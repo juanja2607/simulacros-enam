@@ -4,6 +4,7 @@ import { auth, onAuthStateChanged, signOutProfile, User } from './lib/firebase';
 import {
   checkEmailAccess,
   clearSyncDocCache,
+  compactThematicSession,
   ensureUserProfile,
   fetchUserCloudData,
   mergeExamStores,
@@ -14,7 +15,7 @@ import {
   updateUserProfileCloud,
 } from './lib/firebaseSync';
 import { elapsed, gradeExam } from './lib/grading';
-import { mergeQuestionOutcomes, recordQuestionAttempt } from './lib/mastery';
+import { localDayKey, mergeQuestionOutcomes, normalizeMastery, recordQuestionAttempt } from './lib/mastery';
 import {
   blankRec,
   defaultThematicStore,
@@ -53,17 +54,22 @@ import { ThematicSessionView } from './components/ThematicSessionView';
 import { ThematicSetup } from './components/ThematicSetup';
 import { TopNav } from './components/TopNav';
 
-function parseHash(): { view: AppView; examId: string | null } {
+function parseHash(): { view: AppView; examId: string | null; thematicId: string | null } {
   let h = '';
   try {
     h = decodeURIComponent((window.location.hash || '').replace(/^#/, ''));
   } catch {
     h = '';
   }
-  if (h && EXAMS_BY_ID[h]) return { view: 'exam', examId: h };
-  if (h === 'simulacros') return { view: 'simulacros', examId: null };
-  if (h === 'tematico') return { view: 'tematico', examId: null };
-  return { view: 'home', examId: null };
+  if (h && EXAMS_BY_ID[h]) return { view: 'exam', examId: h, thematicId: null };
+  if (h === 'simulacros') return { view: 'simulacros', examId: null, thematicId: null };
+  if (h === 'tematico') return { view: 'tematico', examId: null, thematicId: null };
+  if (h === 'tematico-run') return { view: 'tematico-run', examId: null, thematicId: null };
+  if (h.startsWith('tematico-run/')) {
+    const thematicId = h.slice('tematico-run/'.length).trim() || null;
+    return { view: 'tematico-run', examId: null, thematicId };
+  }
+  return { view: 'home', examId: null, thematicId: null };
 }
 
 interface BatchTracker {
@@ -80,10 +86,15 @@ export default function App() {
   const [profileLoading, setProfileLoading] = useState(false);
   const [showProfileModal, setShowProfileModal] = useState(false);
   const [syncErrorBanner, setSyncErrorBanner] = useState('');
-  const [accessDeniedEmail, setAccessDeniedEmail] = useState<string | null>(null);
+  const [accessDenied, setAccessDenied] = useState<{
+    email: string;
+    reason?: 'unverified' | 'not-allowed' | 'firestore-error';
+    errorCode?: string;
+  } | null>(null);
 
   const [view, setView] = useState<AppView>('home');
   const [curExamId, setCurExamId] = useState<string | null>(null);
+  const [curThematicId, setCurThematicId] = useState<string | null>(null);
   const [preselectedArea, setPreselectedArea] = useState<AreaCode | null>(null);
 
   const [examStore, setExamStore] = useState<ExamStore>({ v: 1, ts: 0, ex: {} });
@@ -91,6 +102,7 @@ export default function App() {
   const [uiPrefs, setUiPrefs] = useState<UiPrefs>(defaultUiPrefs);
 
   const [banks, setBanks] = useState<LoadedBanksMap>({});
+  const [banksReady, setBanksReady] = useState(false);
   const [saveWarning, setSaveWarning] = useState(false);
 
   // Refs for synchronous access in batched 2-question sync logic (never double-fires in React)
@@ -98,6 +110,7 @@ export default function App() {
   const examStoreRef = useRef<ExamStore>(examStore);
   const thematicStoreRef = useRef<ThematicStatsStore>(thematicStore);
   const banksRef = useRef<LoadedBanksMap>(banks);
+  const curThematicIdRef = useRef<string | null>(curThematicId);
   const pendingCompactThematicRef = useRef<CompactThematicSession | null>(null);
 
   // 2-question batched sync trackers (separate per examId + one for active thematic session)
@@ -107,6 +120,7 @@ export default function App() {
   examStoreRef.current = examStore;
   thematicStoreRef.current = thematicStore;
   banksRef.current = banks;
+  curThematicIdRef.current = curThematicId;
   uidRef.current = firebaseUser?.uid || null;
 
   const reportSyncError = useCallback((err: unknown) => {
@@ -126,6 +140,7 @@ export default function App() {
     const { banks: b } = await loadAllBanks();
     banksRef.current = b;
     setBanks(b);
+    setBanksReady(true);
 
     // If a cloud compact thematic session arrived before banks finished loading, rehydrate it now
     if (pendingCompactThematicRef.current) {
@@ -139,6 +154,25 @@ export default function App() {
         thematicStoreRef.current = nextT;
         setThematicStore(nextT);
         saveThematicStore(nextT, uidRef.current || undefined);
+        return;
+      }
+    }
+
+    // If user reloaded directly onto #tematico-run/<id> without an activeSession, restore from history snapshot
+    const targetTid = curThematicIdRef.current;
+    if (targetTid && (!thematicStoreRef.current.activeSession || thematicStoreRef.current.activeSession.id !== targetTid)) {
+      const match = thematicStoreRef.current.history.find((h) => h.id === targetTid);
+      if (match?.snapshot) {
+        const rebuilt = rehydrateThematicSession(match.snapshot, b);
+        if (rebuilt) {
+          const nextT: ThematicStatsStore = {
+            ...thematicStoreRef.current,
+            activeSession: { ...rebuilt, since: 0 },
+          };
+          thematicStoreRef.current = nextT;
+          setThematicStore(nextT);
+          saveThematicStore(nextT, uidRef.current || undefined);
+        }
       }
     }
   }, []);
@@ -153,6 +187,7 @@ export default function App() {
       const initial = parseHash();
       setView(initial.view);
       setCurExamId(initial.examId);
+      setCurThematicId(initial.thematicId);
       await refreshAssets();
     })();
     return () => {
@@ -189,7 +224,11 @@ export default function App() {
       const access = await checkEmailAccess(user);
       if (cancelled) return;
       if (!access.allowed) {
-        setAccessDeniedEmail(access.email || user.email || 'esta cuenta');
+        setAccessDenied({
+          email: access.email || user.email || 'esta cuenta',
+          reason: access.reason,
+          errorCode: access.errorCode,
+        });
         setFirebaseUser(null);
         uidRef.current = null;
         clearSyncDocCache();
@@ -199,7 +238,7 @@ export default function App() {
         return;
       }
 
-      setAccessDeniedEmail(null);
+      setAccessDenied(null);
       setFirebaseUser(user);
       uidRef.current = user.uid;
 
@@ -238,28 +277,73 @@ export default function App() {
         saveExamStore(mergedExams, user.uid);
 
         // Merge thematic history & outcomes + rehydrate active cloud session if available
+        const localById = new Map<string, ThematicHistoryEntry>();
+        for (const h of localThematic.history) {
+          localById.set(h.id, h);
+        }
+        const mergedHistoryMap = new Map<string, ThematicHistoryEntry>();
+        for (const h of [...cloud.history, ...localThematic.history]) {
+          const existing = mergedHistoryMap.get(h.id);
+          const localMatch = localById.get(h.id);
+          if (!existing) {
+            mergedHistoryMap.set(
+              h.id,
+              localMatch?.snapshot && !h.snapshot
+                ? { ...h, snapshot: localMatch.snapshot }
+                : h,
+            );
+          } else if (!existing.snapshot && h.snapshot) {
+            mergedHistoryMap.set(h.id, { ...existing, snapshot: h.snapshot });
+          }
+        }
+        const mergedHistory = Array.from(mergedHistoryMap.values())
+          .sort((a, b) => b.finishedAt - a.finishedAt)
+          .slice(0, 40)
+          .map((h, idx) => (idx < 15 ? h : { ...h, snapshot: undefined }));
+
         let hydratedActive = localThematic.activeSession;
         if (cloud.compactActiveSession) {
-          const rebuilt = rehydrateThematicSession(cloud.compactActiveSession, banksRef.current);
-          if (rebuilt) {
-            hydratedActive = rebuilt;
-          } else {
-            pendingCompactThematicRef.current = cloud.compactActiveSession;
+          const localMatchesCloud =
+            !!hydratedActive && hydratedActive.id === cloud.compactActiveSession.id;
+          const localIsNewerOrEqual =
+            localMatchesCloud &&
+            hydratedActive !== null &&
+            (hydratedActive.finishedAt > cloud.compactActiveSession.finishedAt ||
+              Object.keys(hydratedActive.answers).length >=
+                Object.keys(cloud.compactActiveSession.answers).length);
+
+          if (!localIsNewerOrEqual) {
+            const rebuilt = rehydrateThematicSession(cloud.compactActiveSession, banksRef.current);
+            if (rebuilt) {
+              hydratedActive = rebuilt;
+            } else {
+              pendingCompactThematicRef.current = cloud.compactActiveSession;
+            }
           }
         } else if (cloud.hasCloudData && !cloud.compactActiveSession) {
-          // If cloud explicitly has thematic state with no active session and local wasn't active, keep null
-          if (!localThematic.activeSession || localThematic.activeSession.finishedAt > 0) {
+          // Keep finished review sessions and demo sessions intact on reload;
+          // only clear an in-progress non-demo local session if cloud closed it on another device.
+          const isFinishedLocal =
+            !!localThematic.activeSession && localThematic.activeSession.finishedAt > 0;
+          const isDemoLocal = !!localThematic.activeSession?.config.isDemo;
+          if (!localThematic.activeSession || (!isFinishedLocal && !isDemoLocal)) {
             hydratedActive = null;
           }
         }
 
-        const mergedHistoryMap = new Map<string, ThematicHistoryEntry>();
-        for (const h of [...cloud.history, ...localThematic.history]) {
-          if (!mergedHistoryMap.has(h.id)) mergedHistoryMap.set(h.id, h);
+        const hashTid = curThematicIdRef.current;
+        if (hashTid && (!hydratedActive || hydratedActive.id !== hashTid)) {
+          const targetEntry = mergedHistory.find((h) => h.id === hashTid);
+          if (targetEntry?.snapshot) {
+            const rebuiltFromHistory = rehydrateThematicSession(
+              targetEntry.snapshot,
+              banksRef.current,
+            );
+            if (rebuiltFromHistory) {
+              hydratedActive = { ...rebuiltFromHistory, since: 0 };
+            }
+          }
         }
-        const mergedHistory = Array.from(mergedHistoryMap.values())
-          .sort((a, b) => b.finishedAt - a.finishedAt)
-          .slice(0, 40);
 
         const mergedOutcomes = mergeQuestionOutcomes(
           localThematic.questionOutcomes,
@@ -314,6 +398,25 @@ export default function App() {
       const next = parseHash();
       setView(next.view);
       setCurExamId(next.examId);
+      setCurThematicId(next.thematicId);
+      if (next.view === 'tematico-run' && next.thematicId) {
+        const curActive = thematicStoreRef.current.activeSession;
+        if (!curActive || curActive.id !== next.thematicId) {
+          const entry = thematicStoreRef.current.history.find((h) => h.id === next.thematicId);
+          if (entry?.snapshot) {
+            const rebuilt = rehydrateThematicSession(entry.snapshot, banksRef.current);
+            if (rebuilt) {
+              const nextStore: ThematicStatsStore = {
+                ...thematicStoreRef.current,
+                activeSession: { ...rebuilt, since: 0 },
+              };
+              thematicStoreRef.current = nextStore;
+              setThematicStore(nextStore);
+              saveThematicStore(nextStore, uidRef.current || undefined);
+            }
+          }
+        }
+      }
     };
     window.addEventListener('hashchange', onHash);
     return () => window.removeEventListener('hashchange', onHash);
@@ -341,16 +444,17 @@ export default function App() {
     return () => window.removeEventListener('storage', onStorage);
   }, [firebaseUser?.uid]);
 
-  const navigate = useCallback((nextView: AppView, examId: string | null = null) => {
+  const navigate = useCallback((nextView: AppView, targetId: string | null = null) => {
     setView(nextView);
-    setCurExamId(examId);
+    setCurExamId(nextView === 'exam' ? targetId : null);
+    setCurThematicId(nextView === 'tematico-run' ? targetId : null);
     const targetHash =
-      nextView === 'exam' && examId
-        ? `#${examId}`
+      nextView === 'exam' && targetId
+        ? `#${targetId}`
         : nextView === 'home'
           ? '#inicio'
-          : nextView === 'tematico-run'
-            ? '#tematico'
+          : nextView === 'tematico-run' && targetId
+            ? `#tematico-run/${targetId}`
             : `#${nextView}`;
     try {
       if (window.location.hash !== targetHash) {
@@ -426,14 +530,15 @@ export default function App() {
       const ok = saveExamStore(nextStore, uidRef.current || undefined);
       if (!ok) setSaveWarning(true);
 
-      // 1b. If the simulacro just transitioned to finished, record every answered valid question in the mastery curve
-      if (!current.done && updated.done > 0) {
+      // 1b. If the simulacro just transitioned to finished (or a finished question was newly marked doubtful), update mastery curve
+      if ((!current.done && updated.done > 0) || (current.done > 0 && updated.f !== current.f)) {
         const g = gradeExam(updated, examId);
         const bank = banksRef.current[examId];
         if (g && bank) {
           const prevThematic = thematicStoreRef.current;
           const nextOutcomes = { ...prevThematic.questionOutcomes };
           let recordedAny = false;
+          const justFinished = !current.done && updated.done > 0;
           for (let i = 0; i < N; i++) {
             if (g.key[i] === 'X') continue;
             const ans = updated.a[i];
@@ -441,13 +546,42 @@ export default function App() {
             const qData = bank[String(i + 1)];
             if (!qData) continue;
             const uidKey = `${examId}:${i + 1}`;
-            nextOutcomes[uidKey] = recordQuestionAttempt(
-              nextOutcomes[uidKey],
-              qData.a,
-              ans === g.key[i],
-              updated.done,
-            );
-            recordedAny = true;
+            const isCorrect = ans === g.key[i];
+            const isDoubtful = updated.f[i] === '1';
+
+            if (justFinished) {
+              nextOutcomes[uidKey] = recordQuestionAttempt(
+                nextOutcomes[uidKey],
+                qData.a,
+                isCorrect,
+                updated.done,
+                isDoubtful,
+              );
+              recordedAny = true;
+            } else if (isDoubtful && current.f[i] !== '1' && isCorrect) {
+              const curOutcome = nextOutcomes[uidKey];
+              if (!curOutcome) {
+                nextOutcomes[uidKey] = recordQuestionAttempt(
+                  undefined,
+                  qData.a,
+                  true,
+                  updated.done,
+                  true,
+                );
+                recordedAny = true;
+              } else {
+                const norm = normalizeMastery(curOutcome);
+                if (norm.ts <= updated.done && norm.correct && !norm.hadError) {
+                  nextOutcomes[uidKey] = {
+                    ...curOutcome,
+                    hadError: true,
+                    streak: 1,
+                    lastCorrectDay: norm.lastCorrectDay || localDayKey(updated.done),
+                  };
+                  recordedAny = true;
+                }
+              }
+            }
           }
           if (recordedAny) {
             const nextThematic: ThematicStatsStore = {
@@ -585,10 +719,9 @@ export default function App() {
       if (!config.isDemo) {
         void flushThematicSync(nextStore);
       }
-      setView('tematico-run');
-      window.scrollTo(0, 0);
+      navigate('tematico-run', session.id);
     },
-    [commitThematicLocal, flushThematicSync],
+    [commitThematicLocal, flushThematicSync, navigate],
   );
 
   /**
@@ -599,8 +732,44 @@ export default function App() {
     (nextSession: ThematicSession) => {
       const prevStore = thematicStoreRef.current;
       const prevSession = prevStore.activeSession;
+      let nextHistory = prevStore.history;
+      let nextOutcomes = prevStore.questionOutcomes;
+      if (nextSession.finishedAt > 0) {
+        const updatedSnapshot = compactThematicSession(nextSession);
+        if (updatedSnapshot) {
+          nextHistory = prevStore.history.map((h) =>
+            h.id === nextSession.id ? { ...h, snapshot: updatedSnapshot } : h,
+          );
+        }
+        if (!nextSession.config.isDemo && nextSession.flagged !== prevSession?.flagged) {
+          let changedOutcomes = false;
+          const patched = { ...prevStore.questionOutcomes };
+          for (const it of nextSession.items) {
+            const nowFlagged = !!nextSession.flagged[it.uid];
+            const wasFlagged = !!prevSession?.flagged[it.uid];
+            if (nowFlagged && !wasFlagged && nextSession.answers[it.uid] === it.correctKey) {
+              const curOutcome = patched[it.uid];
+              if (curOutcome) {
+                const norm = normalizeMastery(curOutcome);
+                if (norm.ts <= nextSession.finishedAt && norm.correct && !norm.hadError) {
+                  patched[it.uid] = {
+                    ...curOutcome,
+                    hadError: true,
+                    streak: 1,
+                    lastCorrectDay: norm.lastCorrectDay || localDayKey(nextSession.finishedAt),
+                  };
+                  changedOutcomes = true;
+                }
+              }
+            }
+          }
+          if (changedOutcomes) nextOutcomes = patched;
+        }
+      }
       const nextStore: ThematicStatsStore = {
         ...prevStore,
+        history: nextHistory,
+        questionOutcomes: nextOutcomes,
         activeSession: nextSession,
       };
 
@@ -658,10 +827,12 @@ export default function App() {
             it.area,
             ok,
             finalSession.finishedAt,
+            !!finalSession.flagged[it.uid],
           );
         }
       }
 
+      const compactSnapshot = compactThematicSession(finalSession);
       const entry: ThematicHistoryEntry = {
         id: finalSession.id,
         finishedAt: finalSession.finishedAt,
@@ -672,13 +843,18 @@ export default function App() {
         feedbackMode: finalSession.config.feedbackMode,
         byArea,
         isDemo: finalSession.config.isDemo,
+        ...(compactSnapshot ? { snapshot: compactSnapshot } : {}),
       };
+
+      const nextHistory = [entry, ...prev.history.filter((h) => h.id !== entry.id)]
+        .slice(0, 40)
+        .map((h, idx) => (idx < 15 ? h : { ...h, snapshot: undefined }));
 
       const nextStore: ThematicStatsStore = {
         ...prev,
         activeSession: finalSession,
         questionOutcomes: nextOutcomes,
-        history: [entry, ...prev.history].slice(0, 40),
+        history: nextHistory,
       };
 
       commitThematicLocal(nextStore);
@@ -690,6 +866,35 @@ export default function App() {
       }
     },
     [commitThematicLocal, flushThematicSync, reportSyncError],
+  );
+
+  const handleOpenThematicHistory = useCallback(
+    (historyId: string) => {
+      const currentActive = thematicStoreRef.current.activeSession;
+      if (currentActive && currentActive.id === historyId) {
+        navigate('tematico-run', currentActive.id);
+        return;
+      }
+      const entry = thematicStoreRef.current.history.find((h) => h.id === historyId);
+      if (!entry?.snapshot) return;
+      const rebuilt = rehydrateThematicSession(entry.snapshot, banksRef.current);
+      if (!rebuilt) return;
+      const reopened: ThematicSession = {
+        ...rebuilt,
+        cur: 0,
+        since: 0,
+      };
+      const nextStore: ThematicStatsStore = {
+        ...thematicStoreRef.current,
+        activeSession: reopened,
+      };
+      commitThematicLocal(nextStore);
+      if (!reopened.config.isDemo) {
+        void flushThematicSync(nextStore);
+      }
+      navigate('tematico-run', reopened.id);
+    },
+    [commitThematicLocal, flushThematicSync, navigate],
   );
 
   const handleRetryMissed = useCallback(
@@ -776,8 +981,8 @@ export default function App() {
       <AuthGate
         isDark={isDarkActive}
         onToggleTheme={() => updateUiPrefs({ theme: isDarkActive ? 'light' : 'dark' })}
-        accessDeniedEmail={accessDeniedEmail}
-        onClearAccessDenied={() => setAccessDeniedEmail(null)}
+        accessDenied={accessDenied}
+        onClearAccessDenied={() => setAccessDenied(null)}
       />
     );
   }
@@ -808,54 +1013,64 @@ export default function App() {
     );
   }
 
-  if (view === 'tematico-run' && thematicStore.activeSession) {
-    return (
-      <ThematicSessionView
-        session={thematicStore.activeSession}
-        onUpdateSession={handleUpdateActiveThematic}
-        onFinishSession={handleFinishThematic}
-        onRetryMissed={handleRetryMissed}
-        onExitToSetup={() => {
-          const s = thematicStoreRef.current.activeSession;
-          if (s && s.finishedAt > 0) {
-            const nextStore: ThematicStatsStore = {
-              ...thematicStoreRef.current,
-              activeSession: null,
-            };
-            commitThematicLocal(nextStore);
-            void flushThematicSync(nextStore);
-          } else if (s) {
-            const paused: ThematicSession =
-              s.since > 0
-                ? { ...s, usedMs: s.usedMs + Math.max(0, Date.now() - s.since), since: 0 }
-                : s;
-            const nextStore: ThematicStatsStore = {
-              ...thematicStoreRef.current,
-              activeSession: paused,
-            };
-            commitThematicLocal(nextStore);
-            if (thematicBatchRef.current.dirty || s.since > 0) {
+  if (view === 'tematico-run') {
+    if (thematicStore.activeSession) {
+      return (
+        <ThematicSessionView
+          session={thematicStore.activeSession}
+          onUpdateSession={handleUpdateActiveThematic}
+          onFinishSession={handleFinishThematic}
+          onRetryMissed={handleRetryMissed}
+          onExitToSetup={() => {
+            const s = thematicStoreRef.current.activeSession;
+            if (s && s.finishedAt > 0) {
+              const nextStore: ThematicStatsStore = {
+                ...thematicStoreRef.current,
+                activeSession: null,
+              };
+              commitThematicLocal(nextStore);
               void flushThematicSync(nextStore);
+            } else if (s) {
+              const paused: ThematicSession =
+                s.since > 0
+                  ? { ...s, usedMs: s.usedMs + Math.max(0, Date.now() - s.since), since: 0 }
+                  : s;
+              const nextStore: ThematicStatsStore = {
+                ...thematicStoreRef.current,
+                activeSession: paused,
+              };
+              commitThematicLocal(nextStore);
+              if (thematicBatchRef.current.dirty || s.since > 0) {
+                void flushThematicSync(nextStore);
+              }
             }
-          }
-          navigate('tematico');
-        }}
-        onExitHome={() => {
-          const s = thematicStoreRef.current.activeSession;
-          if (s && s.finishedAt > 0) {
-            const nextStore: ThematicStatsStore = {
-              ...thematicStoreRef.current,
-              activeSession: null,
-            };
-            commitThematicLocal(nextStore);
-            void flushThematicSync(nextStore);
-          } else if (s && thematicBatchRef.current.dirty) {
-            void flushThematicSync(thematicStoreRef.current);
-          }
-          navigate('home');
-        }}
-      />
-    );
+            navigate('tematico');
+          }}
+          onExitHome={() => {
+            const s = thematicStoreRef.current.activeSession;
+            if (s && s.finishedAt > 0) {
+              const nextStore: ThematicStatsStore = {
+                ...thematicStoreRef.current,
+                activeSession: null,
+              };
+              commitThematicLocal(nextStore);
+              void flushThematicSync(nextStore);
+            } else if (s && thematicBatchRef.current.dirty) {
+              void flushThematicSync(thematicStoreRef.current);
+            }
+            navigate('home');
+          }}
+        />
+      );
+    }
+
+    if (!banksReady || pendingCompactThematicRef.current) {
+      return (
+        <div className="flex min-h-screen items-center justify-center bg-[#F8FAFC] text-sm text-slate-500 dark:bg-[#0D1117] dark:text-slate-400">
+          Cargando repaso guardado…
+        </div>
+      );
+    }
   }
 
   return (
@@ -895,7 +1110,10 @@ export default function App() {
             }}
             onSelectArea={handleSelectAreaReview}
             onOpenExam={handleOpenExam}
-            onResumeThematic={() => setView('tematico-run')}
+            onResumeThematic={() =>
+              navigate('tematico-run', thematicStoreRef.current.activeSession?.id || null)
+            }
+            onOpenThematicHistory={handleOpenThematicHistory}
           />
         )}
 
@@ -907,14 +1125,16 @@ export default function App() {
           />
         )}
 
-        {view === 'tematico' && (
+        {(view === 'tematico' || (view === 'tematico-run' && !thematicStore.activeSession)) && (
           <ThematicSetup
             banks={banks}
             examStore={examStore}
             thematicStore={thematicStore}
             initialArea={preselectedArea}
             onStartSession={handleStartThematic}
-            onResumeActive={() => setView('tematico-run')}
+            onResumeActive={() =>
+              navigate('tematico-run', thematicStoreRef.current.activeSession?.id || null)
+            }
             onDiscardActive={() => {
               const nextStore: ThematicStatsStore = {
                 ...thematicStoreRef.current,

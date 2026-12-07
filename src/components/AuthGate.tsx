@@ -5,14 +5,18 @@ import { signInWithGooglePopup } from '../lib/firebase';
 interface AuthGateProps {
   isDark: boolean;
   onToggleTheme: () => void;
-  accessDeniedEmail?: string | null;
+  accessDenied?: {
+    email: string;
+    reason?: 'unverified' | 'not-allowed' | 'firestore-error';
+    errorCode?: string;
+  } | null;
   onClearAccessDenied?: () => void;
 }
 
 export const AuthGate: React.FC<AuthGateProps> = ({
   isDark,
   onToggleTheme,
-  accessDeniedEmail,
+  accessDenied,
   onClearAccessDenied,
 }) => {
   const [signingIn, setSigningIn] = useState(false);
@@ -72,16 +76,33 @@ export const AuthGate: React.FC<AuthGateProps> = ({
             Acceso reservado para cuentas autorizadas.
           </p>
 
-          {accessDeniedEmail && (
+          {accessDenied && (
             <div className="mt-4 flex items-start gap-2.5 rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-3 text-xs leading-relaxed text-amber-900 dark:border-amber-900/50 dark:bg-amber-950/40 dark:text-amber-200">
               <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
               <div>
-                <p className="font-semibold">Acceso no autorizado</p>
-                <p className="mt-0.5">
-                  El correo <span className="font-mono">{accessDeniedEmail}</span> no está
-                  habilitado para ingresar. Solicita autorización al administrador o elige otra
-                  cuenta.
-                </p>
+                {accessDenied.reason === 'firestore-error' ? (
+                  <>
+                    <p className="font-semibold">Error de conexión o permisos en Firestore</p>
+                    <p className="mt-0.5">
+                      Google validó <span className="font-mono">{accessDenied.email}</span>, pero no
+                      se pudo consultar la colección <span className="font-mono">allowedUsers</span>
+                      {accessDenied.errorCode ? ` (${accessDenied.errorCode})` : ''}. Verifica que
+                      las reglas de Firestore estén publicadas en el proyecto{' '}
+                      <span className="font-mono">censo-hnch</span> y que el secreto{' '}
+                      <span className="font-mono">VITE_FIREBASE_API_KEY</span> corresponda a ese
+                      mismo proyecto.
+                    </p>
+                  </>
+                ) : (
+                  <>
+                    <p className="font-semibold">Acceso no autorizado</p>
+                    <p className="mt-0.5">
+                      El correo <span className="font-mono">{accessDenied.email}</span> no está
+                      habilitado para ingresar. Solicita autorización al administrador o elige otra
+                      cuenta.
+                    </p>
+                  </>
+                )}
               </div>
             </div>
           )}

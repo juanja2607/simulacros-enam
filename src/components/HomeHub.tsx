@@ -14,6 +14,7 @@ interface HomeHubProps {
   onSelectArea: (area: AreaCode) => void;
   onOpenExam: (id: string) => void;
   onResumeThematic: () => void;
+  onOpenThematicHistory: (historyId: string) => void;
 }
 
 interface AreaPerf {
@@ -34,6 +35,8 @@ interface RecentRevision {
   detail: string;
   scoreLabel: string;
   examId?: string;
+  thematicHistoryId?: string;
+  canReview?: boolean;
 }
 
 export const HomeHub: React.FC<HomeHubProps> = ({
@@ -44,14 +47,13 @@ export const HomeHub: React.FC<HomeHubProps> = ({
   onSelectArea,
   onOpenExam,
   onResumeThematic,
+  onOpenThematicHistory,
 }) => {
   const [sortByWeakest, setSortByWeakest] = useState(false);
 
   const stats = useMemo(() => {
     const exams = examStore.ex;
     let doneExams = 0;
-    let sumNota = 0;
-    let gradedCount = 0;
     let activeExamId: string | null = null;
     let pausedExamId: string | null = null;
 
@@ -64,8 +66,6 @@ export const HomeHub: React.FC<HomeHubProps> = ({
         doneExams++;
         const g = gradeExam(r, e.id);
         if (g) {
-          sumNota += g.nota;
-          gradedCount++;
           recentList.push({
             id: `sim-${e.id}`,
             kind: 'simulacro',
@@ -101,6 +101,13 @@ export const HomeHub: React.FC<HomeHubProps> = ({
         .join(', ');
       const extra = h.areas.length > 2 ? ` +${h.areas.length - 2}` : '';
       const pct = h.total > 0 ? Math.round((h.correct / h.total) * 100) : 0;
+      const hasResolvableSnapshot =
+        thematicStore.activeSession?.id === h.id ||
+        (!!h.snapshot &&
+          h.snapshot.itemUids.some((uid) => {
+            const [exId, qStr] = uid.split(':');
+            return !!banks[exId]?.[qStr];
+          }));
       recentList.push({
         id: `th-${h.id}`,
         kind: 'tematico',
@@ -108,6 +115,8 @@ export const HomeHub: React.FC<HomeHubProps> = ({
         title: `${areaNames}${extra}`,
         detail: `${h.correct}/${h.total} aciertos`,
         scoreLabel: `${pct}%`,
+        thematicHistoryId: h.id,
+        canReview: hasResolvableSnapshot,
       });
     }
 
@@ -136,8 +145,6 @@ export const HomeHub: React.FC<HomeHubProps> = ({
     let totalMastered = 0;
     let totalReinforcing = 0;
     let totalErrors = 0;
-    let totalFirstCorrect = 0;
-    let totalScoreSum = 0;
 
     for (const m of masteryMap.values()) {
       if (!(m.area in areaMap)) continue;
@@ -145,8 +152,6 @@ export const HomeHub: React.FC<HomeHubProps> = ({
       bucket.total++;
       bucket.scoreSum += m.score;
       totalAnswered++;
-      totalScoreSum += m.score;
-      if (m.firstCorrect) totalFirstCorrect++;
 
       if (m.level === 'mastered') {
         bucket.mastered++;
@@ -173,24 +178,14 @@ export const HomeHub: React.FC<HomeHubProps> = ({
       };
     });
 
-    const totalThematicRuns = thematicStore.history.filter((h) => !h.isDemo).length;
-    const masteryPct = totalAnswered > 0 ? Math.round((totalScoreSum / totalAnswered) * 100) : null;
-    const firstAttemptPct =
-      totalAnswered > 0 ? Math.round((totalFirstCorrect / totalAnswered) * 100) : null;
-
     return {
       doneExams,
-      avgNota: gradedCount ? sumNota / gradedCount : null,
-      totalThematicRuns,
       totalAnswered,
       totalMastered,
       totalReinforcing,
       totalErrors,
-      totalFirstCorrect,
-      masteryPct,
-      firstAttemptPct,
       byArea,
-      recent: recentList.slice(0, 6),
+      recent: recentList.slice(0, 3),
       resumeExamId: activeExamId || pausedExamId,
     };
   }, [examStore, thematicStore, banks]);
@@ -312,46 +307,133 @@ export const HomeHub: React.FC<HomeHubProps> = ({
         <h1 className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
           Resumen de desempeño
         </h1>
-        <div className="mt-3 grid grid-cols-2 gap-px overflow-hidden rounded-xl border border-slate-200 bg-slate-200 sm:grid-cols-4 dark:border-slate-800 dark:bg-slate-800">
-          <div className="bg-white p-4 dark:bg-[#141922]">
-            <p className="text-xs text-slate-500 dark:text-slate-400">Dominio real</p>
-            <p className="mt-1 font-mono text-2xl font-semibold tabular-nums text-slate-900 dark:text-slate-50">
-              {stats.masteryPct !== null ? `${stats.masteryPct}%` : '—'}
-            </p>
-            <p className="mt-0.5 font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
-              {stats.totalMastered} dom. · {stats.totalReinforcing} ref. · {stats.totalErrors} err.
-            </p>
+        <div className="mt-3 grid grid-cols-1 gap-px overflow-hidden rounded-xl border border-slate-200 bg-slate-200 sm:grid-cols-[minmax(0,1fr)_180px] dark:border-slate-800 dark:bg-slate-800">
+          <div className="flex flex-col justify-between gap-5 bg-white p-5 sm:flex-row sm:items-center dark:bg-[#141922]">
+            <div>
+              <p className="text-xs text-slate-500 dark:text-slate-400">Tarjetas revisadas</p>
+              <p className="mt-1 font-mono text-3xl font-semibold tabular-nums text-slate-900 dark:text-slate-50">
+                {stats.totalAnswered}
+              </p>
+            </div>
+
+            {(() => {
+              const r = 36;
+              const circ = 2 * Math.PI * r;
+              const total = stats.totalAnswered;
+              const masteredLen = total > 0 ? (stats.totalMastered / total) * circ : 0;
+              const reinforcingLen = total > 0 ? (stats.totalReinforcing / total) * circ : 0;
+              const errorsLen = total > 0 ? (stats.totalErrors / total) * circ : 0;
+              const masteredPct = total > 0 ? Math.round((stats.totalMastered / total) * 100) : 0;
+              const reinforcingPct =
+                total > 0 ? Math.round((stats.totalReinforcing / total) * 100) : 0;
+              const errorsPct = total > 0 ? Math.round((stats.totalErrors / total) * 100) : 0;
+
+              return (
+                <div className="flex items-center gap-5">
+                  <div className="h-22 w-22 shrink-0">
+                    <svg
+                      viewBox="0 0 100 100"
+                      className="h-full w-full -rotate-90"
+                      role="img"
+                      aria-label={`Distribución de tarjetas: Dominada ${masteredPct}% (${stats.totalMastered}), En refuerzo ${reinforcingPct}% (${stats.totalReinforcing}), Errores ${errorsPct}% (${stats.totalErrors})`}
+                    >
+                      <circle
+                        cx="50"
+                        cy="50"
+                        r={r}
+                        fill="none"
+                        strokeWidth="14"
+                        className="stroke-slate-100 dark:stroke-slate-800"
+                      />
+                      {total > 0 && stats.totalMastered > 0 && (
+                        <circle
+                          cx="50"
+                          cy="50"
+                          r={r}
+                          fill="none"
+                          strokeWidth="14"
+                          strokeLinecap="butt"
+                          strokeDasharray={`${masteredLen} ${circ}`}
+                          strokeDashoffset={0}
+                          className="stroke-emerald-600 dark:stroke-emerald-400"
+                        />
+                      )}
+                      {total > 0 && stats.totalReinforcing > 0 && (
+                        <circle
+                          cx="50"
+                          cy="50"
+                          r={r}
+                          fill="none"
+                          strokeWidth="14"
+                          strokeLinecap="butt"
+                          strokeDasharray={`${reinforcingLen} ${circ}`}
+                          strokeDashoffset={-masteredLen}
+                          className="stroke-amber-500 dark:stroke-amber-400"
+                        />
+                      )}
+                      {total > 0 && stats.totalErrors > 0 && (
+                        <circle
+                          cx="50"
+                          cy="50"
+                          r={r}
+                          fill="none"
+                          strokeWidth="14"
+                          strokeLinecap="butt"
+                          strokeDasharray={`${errorsLen} ${circ}`}
+                          strokeDashoffset={-(masteredLen + reinforcingLen)}
+                          className="stroke-red-600 dark:stroke-red-400"
+                        />
+                      )}
+                    </svg>
+                  </div>
+
+                  <dl className="min-w-[170px] space-y-1.5 text-xs">
+                    <div className="flex items-center justify-between gap-4">
+                      <dt className="inline-flex items-center gap-1.5 text-slate-600 dark:text-slate-300">
+                        <span className="h-2 w-2 rounded-full bg-emerald-600 dark:bg-emerald-400" />
+                        Dominada
+                      </dt>
+                      <dd className="font-mono font-semibold tabular-nums text-slate-900 dark:text-slate-100">
+                        {stats.totalMastered}{' '}
+                        <span className="font-normal text-slate-400 dark:text-slate-500">
+                          ({masteredPct}%)
+                        </span>
+                      </dd>
+                    </div>
+                    <div className="flex items-center justify-between gap-4">
+                      <dt className="inline-flex items-center gap-1.5 text-slate-600 dark:text-slate-300">
+                        <span className="h-2 w-2 rounded-full bg-amber-500 dark:bg-amber-400" />
+                        En refuerzo
+                      </dt>
+                      <dd className="font-mono font-semibold tabular-nums text-slate-900 dark:text-slate-100">
+                        {stats.totalReinforcing}{' '}
+                        <span className="font-normal text-slate-400 dark:text-slate-500">
+                          ({reinforcingPct}%)
+                        </span>
+                      </dd>
+                    </div>
+                    <div className="flex items-center justify-between gap-4">
+                      <dt className="inline-flex items-center gap-1.5 text-slate-600 dark:text-slate-300">
+                        <span className="h-2 w-2 rounded-full bg-red-600 dark:bg-red-400" />
+                        Errores
+                      </dt>
+                      <dd className="font-mono font-semibold tabular-nums text-slate-900 dark:text-slate-100">
+                        {stats.totalErrors}{' '}
+                        <span className="font-normal text-slate-400 dark:text-slate-500">
+                          ({errorsPct}%)
+                        </span>
+                      </dd>
+                    </div>
+                  </dl>
+                </div>
+              );
+            })()}
           </div>
 
-          <div className="bg-white p-4 dark:bg-[#141922]">
-            <p className="text-xs text-slate-500 dark:text-slate-400">1.er intento</p>
-            <p className="mt-1 font-mono text-2xl font-semibold tabular-nums text-slate-900 dark:text-slate-50">
-              {stats.firstAttemptPct !== null ? `${stats.firstAttemptPct}%` : '—'}
-            </p>
-            <p className="mt-0.5 font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
-              {stats.totalAnswered > 0
-                ? `${stats.totalFirstCorrect}/${stats.totalAnswered} evaluadas`
-                : 'Sin registros aún'}
-            </p>
-          </div>
-
-          <div className="bg-white p-4 dark:bg-[#141922]">
+          <div className="flex flex-col justify-center bg-white p-5 dark:bg-[#141922]">
             <p className="text-xs text-slate-500 dark:text-slate-400">Simulacros</p>
-            <p className="mt-1 font-mono text-2xl font-semibold tabular-nums text-slate-900 dark:text-slate-50">
+            <p className="mt-1 font-mono text-3xl font-semibold tabular-nums text-slate-900 dark:text-slate-50">
               {stats.doneExams}
-            </p>
-            <p className="mt-0.5 font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
-              {stats.avgNota !== null ? `Promedio ${dec(stats.avgNota, 2)} / 20` : 'Ninguno finalizado'}
-            </p>
-          </div>
-
-          <div className="bg-white p-4 dark:bg-[#141922]">
-            <p className="text-xs text-slate-500 dark:text-slate-400">Repasos temáticos</p>
-            <p className="mt-1 font-mono text-2xl font-semibold tabular-nums text-slate-900 dark:text-slate-50">
-              {stats.totalThematicRuns}
-            </p>
-            <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-              {stats.totalThematicRuns === 1 ? 'Sesión completada' : 'Sesiones completadas'}
             </p>
           </div>
         </div>
@@ -467,7 +549,7 @@ export const HomeHub: React.FC<HomeHubProps> = ({
         </div>
 
         <p className="mt-2 text-[11px] text-slate-400 dark:text-slate-500">
-          Un error pasa a Dominada tras 2 aciertos consecutivos en días distintos (1 acierto cuenta como En refuerzo).
+          Un error o un acierto marcado como dudoso pasa a Dominada tras 2 aciertos consecutivos sin duda en días distintos (mientras tanto cuenta como En refuerzo).
         </p>
       </section>
 
@@ -479,37 +561,65 @@ export const HomeHub: React.FC<HomeHubProps> = ({
           </h2>
           <div className="mt-3 overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-[#141922]">
             <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
-              {stats.recent.map((item) => (
-                <div
-                  key={item.id}
-                  className="flex items-center justify-between gap-4 px-4 py-3 text-sm sm:px-5"
-                >
-                  <div className="min-w-0">
-                    <p className="truncate font-medium text-slate-900 dark:text-slate-100">
-                      {item.title}
-                    </p>
-                    <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                      {item.kind === 'simulacro' ? 'Simulacro' : 'Repaso'} · {day(item.ts)} ·{' '}
-                      {item.detail}
-                    </p>
-                  </div>
+              {stats.recent.map((item) => {
+                const isReviewable =
+                  !!item.examId || (!!item.thematicHistoryId && !!item.canReview);
 
-                  <div className="flex shrink-0 items-center gap-3">
-                    <span className="font-mono text-xs font-semibold tabular-nums text-slate-800 dark:text-slate-200">
-                      {item.scoreLabel}
-                    </span>
-                    {item.examId && (
-                      <button
-                        type="button"
-                        onClick={() => onOpenExam(item.examId!)}
-                        className="cursor-pointer text-xs font-semibold text-[#1B3B5F] hover:underline dark:text-[#8AB4E8]"
-                      >
-                        Revisar
-                      </button>
-                    )}
+                const handleOpen = () => {
+                  if (item.examId) onOpenExam(item.examId);
+                  else if (item.thematicHistoryId && item.canReview) {
+                    onOpenThematicHistory(item.thematicHistoryId);
+                  }
+                };
+
+                const rowContent = (
+                  <>
+                    <div className="min-w-0">
+                      <p className="truncate font-medium text-slate-900 transition-colors group-hover:text-[#1B3B5F] dark:text-slate-100 dark:group-hover:text-[#8AB4E8]">
+                        {item.title}
+                      </p>
+                      <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                        {item.kind === 'simulacro' ? 'Simulacro' : 'Repaso'} · {day(item.ts)} ·{' '}
+                        {item.detail}
+                      </p>
+                    </div>
+
+                    <div className="flex shrink-0 items-center gap-3">
+                      <span className="font-mono text-xs font-semibold tabular-nums text-slate-800 dark:text-slate-200">
+                        {item.scoreLabel}
+                      </span>
+                      {isReviewable ? (
+                        <span className="inline-flex items-center gap-1 text-xs font-semibold text-[#1B3B5F] group-hover:underline dark:text-[#8AB4E8]">
+                          Revisar
+                          <ArrowRight className="h-3.5 w-3.5 transition-transform group-hover:translate-x-0.5" />
+                        </span>
+                      ) : (
+                        <span className="text-[11px] text-slate-400 dark:text-slate-500">
+                          Solo resumen
+                        </span>
+                      )}
+                    </div>
+                  </>
+                );
+
+                return isReviewable ? (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={handleOpen}
+                    className="group flex w-full cursor-pointer items-center justify-between gap-4 px-4 py-3 text-left text-sm transition-colors hover:bg-slate-50 sm:px-5 dark:hover:bg-slate-800/40"
+                  >
+                    {rowContent}
+                  </button>
+                ) : (
+                  <div
+                    key={item.id}
+                    className="flex items-center justify-between gap-4 px-4 py-3 text-sm sm:px-5"
+                  >
+                    {rowContent}
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         </section>

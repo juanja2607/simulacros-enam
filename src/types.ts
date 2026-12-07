@@ -148,6 +148,7 @@ export interface ThematicHistoryEntry {
   feedbackMode: ThematicFeedbackMode;
   byArea: Partial<Record<AreaCode, { ok: number; total: number }>>;
   isDemo?: boolean;
+  snapshot?: CompactThematicSession;
 }
 
 export type MasteryLevel = 'error' | 'reinforcing' | 'mastered';

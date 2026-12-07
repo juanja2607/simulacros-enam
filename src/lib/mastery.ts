@@ -93,18 +93,21 @@ export function normalizeMastery(rec: QuestionMasteryRecord): NormalizedMastery 
  * Updates a question's mastery curve record after an evaluated attempt.
  *
  * Rules:
- * - First attempt correct (no prior errors) -> Mastered immediately (100%).
+ * - First attempt correct without doubt -> Mastered immediately (100%).
  * - Any miss (first time or relapse) -> Active Error (0%), hadError = true, streak = 0.
- * - Correct after an error -> Streak advances ONLY on distinct calendar days:
+ * - Correct answer marked as doubtful -> Reinforcing (50%, hadError = true, streak = 1),
+ *   requiring clean recovery on a distinct calendar day before mastering.
+ * - Correct after an error/doubt -> Streak advances ONLY on distinct calendar days:
  *   - 1st recovery hit -> Reinforcing (50%, streak = 1).
  *   - Same-day repeat hit -> Keeps streak = 1 (still Reinforcing, avoids short-term inflation).
- *   - 2nd consecutive hit on a different calendar day -> Mastered (100%, streak = 2).
+ *   - 2nd consecutive clean hit on a different calendar day -> Mastered (100%, streak = 2).
  */
 export function recordQuestionAttempt(
   prev: QuestionMasteryRecord | undefined,
   area: AreaCode,
   isCorrect: boolean,
   ts: number = Date.now(),
+  isDoubtful: boolean = false,
 ): QuestionMasteryRecord {
   const day = localDayKey(ts);
 
@@ -116,7 +119,7 @@ export function recordQuestionAttempt(
       firstCorrect: isCorrect,
       attempts: 1,
       misses: isCorrect ? 0 : 1,
-      hadError: !isCorrect,
+      hadError: !isCorrect || isDoubtful,
       streak: isCorrect ? 1 : 0,
       lastCorrectDay: isCorrect ? day : '',
     };
@@ -138,7 +141,22 @@ export function recordQuestionAttempt(
     };
   }
 
-  // Correct attempt
+  // Correct attempt marked as doubtful: keep/move into Reinforcing until verified cleanly
+  if (isDoubtful) {
+    return {
+      area,
+      correct: true,
+      ts,
+      firstCorrect: base.firstCorrect,
+      attempts: base.attempts + 1,
+      misses: base.misses,
+      hadError: true,
+      streak: 1,
+      lastCorrectDay: day,
+    };
+  }
+
+  // Clean correct attempt
   let nextStreak = base.streak;
   let nextLastDay = base.lastCorrectDay;
 
@@ -187,7 +205,7 @@ export function buildUnifiedMasteryMap(
     map.set(uid, normalizeMastery(rec));
   }
 
-  // 2. Backfill from finished simulacros for any question not yet recorded in questionOutcomes
+  // 2. Backfill from finished simulacros and ensure doubtful correct answers stay in reinforcement
   for (const e of EXAMS) {
     const r = examStore.ex[e.id];
     if (!r || !r.done) continue;
@@ -203,11 +221,28 @@ export function buildUnifiedMasteryMap(
       if (!qData) continue;
 
       const uid = `${e.id}:${i + 1}`;
-      if (map.has(uid)) continue;
-
       const isCorrect = ans === g.key[i];
-      const rec = recordQuestionAttempt(undefined, qData.a, isCorrect, r.done);
-      map.set(uid, normalizeMastery(rec));
+      const isDoubtful = r.f[i] === '1';
+      const existing = map.get(uid);
+
+      if (!existing) {
+        const rec = recordQuestionAttempt(undefined, qData.a, isCorrect, r.done, isDoubtful);
+        map.set(uid, normalizeMastery(rec));
+      } else if (isDoubtful && existing.correct && !existing.hadError && existing.ts <= r.done) {
+        map.set(uid, normalizeMastery({ ...existing, hadError: true, streak: 1 }));
+      }
+    }
+  }
+
+  // 3. Ensure previously finished thematic sessions with doubtful correct answers also show as reinforcing
+  for (const h of thematicStore.history || []) {
+    if (h.isDemo || !h.snapshot?.flagged) continue;
+    for (const [uid, isFlagged] of Object.entries(h.snapshot.flagged)) {
+      if (!isFlagged) continue;
+      const existing = map.get(uid);
+      if (existing && existing.correct && !existing.hadError && existing.ts <= h.finishedAt) {
+        map.set(uid, normalizeMastery({ ...existing, hadError: true, streak: 1 }));
+      }
     }
   }
 

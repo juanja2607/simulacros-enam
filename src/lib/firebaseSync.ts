@@ -156,6 +156,8 @@ export function compactThematicSession(session: ThematicSession | null): Compact
     config: {
       areas: session.config.areas.filter((a) => VALID_AREAS.has(a)).slice(0, 10),
       examIds: (session.config.examIds || []).slice(0, 20),
+      ...(Number.isFinite(session.config.yearFrom) ? { yearFrom: session.config.yearFrom } : {}),
+      ...(Number.isFinite(session.config.yearTo) ? { yearTo: session.config.yearTo } : {}),
       status: session.config.status,
       count: toSafeInt(session.config.count, 0, 500),
       order: session.config.order,
@@ -232,7 +234,8 @@ export interface EmailAccessResult {
   allowed: boolean;
   isAdmin: boolean;
   email: string;
-  reason?: 'unverified' | 'not-allowed';
+  reason?: 'unverified' | 'not-allowed' | 'firestore-error';
+  errorCode?: string;
 }
 
 /**
@@ -259,8 +262,10 @@ export async function checkEmailAccess(user: User): Promise<EmailAccessResult> {
       return { allowed: false, isAdmin: false, email, reason: 'not-allowed' };
     }
     return { allowed: true, isAdmin: false, email };
-  } catch {
-    return { allowed: false, isAdmin: false, email, reason: 'not-allowed' };
+  } catch (err) {
+    const code = (err as { code?: string })?.code || '';
+    console.error('checkEmailAccess error:', code, err);
+    return { allowed: false, isAdmin: false, email, reason: 'firestore-error', errorCode: code };
   }
 }
 
@@ -663,8 +668,8 @@ export async function syncThematicStateToCloud(
   const path = `users/${uid}/thematicState/current`;
   const ref = doc(db, 'users', uid, 'thematicState', 'current');
   const compact = compactThematicSession(store.activeSession);
-  const hasActiveSession = compact !== null && compact.finishedAt === 0;
-  const activeSessionMap = hasActiveSession && compact ? compact : {};
+  const hasActiveSession = compact !== null;
+  const activeSessionMap = compact ?? {};
 
   // Cap outcomes map to 2500 entries matching blueprint rules
   const outcomesEntries = Object.entries(store.questionOutcomes || {}).slice(-2500);
