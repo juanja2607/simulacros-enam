@@ -15,7 +15,7 @@ import {
   updateUserProfileCloud,
 } from './lib/firebaseSync';
 import { elapsed, gradeExam } from './lib/grading';
-import { localDayKey, mergeQuestionOutcomes, normalizeMastery, recordQuestionAttempt } from './lib/mastery';
+import { enforceDoubtfulReinforcing, mergeQuestionOutcomes, normalizeMastery, recordQuestionAttempt } from './lib/mastery';
 import {
   blankRec,
   defaultThematicStore,
@@ -530,8 +530,11 @@ export default function App() {
       const ok = saveExamStore(nextStore, uidRef.current || undefined);
       if (!ok) setSaveWarning(true);
 
-      // 1b. If the simulacro just transitioned to finished (or a finished question was newly marked doubtful), update mastery curve
-      if ((!current.done && updated.done > 0) || (current.done > 0 && updated.f !== current.f)) {
+      // 1b. If the simulacro just transitioned to finished, received a manual key, or had doubtful flags changed while finished, update mastery curve
+      if (
+        (!current.done && updated.done > 0) ||
+        (current.done > 0 && (updated.f !== current.f || updated.key !== current.key))
+      ) {
         const g = gradeExam(updated, examId);
         const bank = banksRef.current[examId];
         if (g && bank) {
@@ -539,6 +542,7 @@ export default function App() {
           const nextOutcomes = { ...prevThematic.questionOutcomes };
           let recordedAny = false;
           const justFinished = !current.done && updated.done > 0;
+          const keyUpdatedAfterFinish = current.done > 0 && updated.key !== current.key;
           for (let i = 0; i < N; i++) {
             if (g.key[i] === 'X') continue;
             const ans = updated.a[i];
@@ -549,7 +553,7 @@ export default function App() {
             const isCorrect = ans === g.key[i];
             const isDoubtful = updated.f[i] === '1';
 
-            if (justFinished) {
+            if (justFinished || keyUpdatedAfterFinish) {
               nextOutcomes[uidKey] = recordQuestionAttempt(
                 nextOutcomes[uidKey],
                 qData.a,
@@ -558,28 +562,28 @@ export default function App() {
                 isDoubtful,
               );
               recordedAny = true;
-            } else if (isDoubtful && current.f[i] !== '1' && isCorrect) {
+            } else if (isDoubtful && isCorrect) {
               const curOutcome = nextOutcomes[uidKey];
-              if (!curOutcome) {
-                nextOutcomes[uidKey] = recordQuestionAttempt(
-                  undefined,
-                  qData.a,
-                  true,
-                  updated.done,
-                  true,
-                );
-                recordedAny = true;
-              } else {
-                const norm = normalizeMastery(curOutcome);
-                if (norm.ts <= updated.done && norm.correct && !norm.hadError) {
-                  nextOutcomes[uidKey] = {
-                    ...curOutcome,
-                    hadError: true,
-                    streak: 1,
-                    lastCorrectDay: norm.lastCorrectDay || localDayKey(updated.done),
-                  };
+              const norm = curOutcome ? normalizeMastery(curOutcome) : null;
+              const newlyFlagged = current.f[i] !== '1';
+              if (newlyFlagged) {
+                if (!norm || (norm.correct && norm.level === 'mastered')) {
+                  nextOutcomes[uidKey] = enforceDoubtfulReinforcing(
+                    curOutcome,
+                    qData.a,
+                    Date.now(),
+                    true,
+                  );
                   recordedAny = true;
                 }
+              } else if (!norm || (norm.ts <= updated.done && norm.correct && norm.level === 'mastered')) {
+                nextOutcomes[uidKey] = enforceDoubtfulReinforcing(
+                  curOutcome,
+                  qData.a,
+                  updated.done,
+                  false,
+                );
+                recordedAny = true;
               }
             }
           }
@@ -734,6 +738,7 @@ export default function App() {
       const prevSession = prevStore.activeSession;
       let nextHistory = prevStore.history;
       let nextOutcomes = prevStore.questionOutcomes;
+      let outcomesChanged = false;
       if (nextSession.finishedAt > 0) {
         const updatedSnapshot = compactThematicSession(nextSession);
         if (updatedSnapshot) {
@@ -742,28 +747,39 @@ export default function App() {
           );
         }
         if (!nextSession.config.isDemo && nextSession.flagged !== prevSession?.flagged) {
-          let changedOutcomes = false;
           const patched = { ...prevStore.questionOutcomes };
           for (const it of nextSession.items) {
+            if (it.correctKey === 'X') continue;
             const nowFlagged = !!nextSession.flagged[it.uid];
             const wasFlagged = !!prevSession?.flagged[it.uid];
-            if (nowFlagged && !wasFlagged && nextSession.answers[it.uid] === it.correctKey) {
+            if (nowFlagged && nextSession.answers[it.uid] === it.correctKey) {
               const curOutcome = patched[it.uid];
-              if (curOutcome) {
-                const norm = normalizeMastery(curOutcome);
-                if (norm.ts <= nextSession.finishedAt && norm.correct && !norm.hadError) {
-                  patched[it.uid] = {
-                    ...curOutcome,
-                    hadError: true,
-                    streak: 1,
-                    lastCorrectDay: norm.lastCorrectDay || localDayKey(nextSession.finishedAt),
-                  };
-                  changedOutcomes = true;
+              const norm = curOutcome ? normalizeMastery(curOutcome) : null;
+              if (!wasFlagged) {
+                if (!norm || (norm.correct && norm.level === 'mastered')) {
+                  patched[it.uid] = enforceDoubtfulReinforcing(
+                    curOutcome,
+                    it.area,
+                    Date.now(),
+                    true,
+                  );
+                  outcomesChanged = true;
                 }
+              } else if (
+                !norm ||
+                (norm.ts <= nextSession.finishedAt && norm.correct && norm.level === 'mastered')
+              ) {
+                patched[it.uid] = enforceDoubtfulReinforcing(
+                  curOutcome,
+                  it.area,
+                  nextSession.finishedAt,
+                  false,
+                );
+                outcomesChanged = true;
               }
             }
           }
-          if (changedOutcomes) nextOutcomes = patched;
+          if (outcomesChanged) nextOutcomes = patched;
         }
       }
       const nextStore: ThematicStatsStore = {
@@ -798,7 +814,7 @@ export default function App() {
         tracker.passedTransitions += 1;
       }
 
-      if (tracker.dirty && tracker.passedTransitions >= SYNC_EVERY_N_QUESTIONS) {
+      if (outcomesChanged || (tracker.dirty && tracker.passedTransitions >= SYNC_EVERY_N_QUESTIONS)) {
         void flushThematicSync(nextStore);
       }
     },
@@ -821,7 +837,7 @@ export default function App() {
           correct++;
           byArea[it.area]!.ok++;
         }
-        if (!finalSession.config.isDemo && ans) {
+        if (!finalSession.config.isDemo && ans && it.correctKey !== 'X') {
           nextOutcomes[it.uid] = recordQuestionAttempt(
             nextOutcomes[it.uid],
             it.area,

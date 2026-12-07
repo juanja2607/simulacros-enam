@@ -115,6 +115,7 @@ export const ExamWorkspace: React.FC<ExamWorkspaceProps> = ({
 
   const c = useMemo(() => counts(record), [record]);
   const g = useMemo(() => gradeExam(record, examId), [record, examId]);
+  const isReviewLocked = !!record.done || !!g;
   const el = record.used + (record.since ? Math.max(0, nowMs - record.since) : 0);
   const rem = LIMIT - el;
   const paceDiff = el >= 60000 && !record.done ? c.ans - Math.min(N, Math.floor(el / 60000)) : null;
@@ -144,7 +145,9 @@ export const ExamWorkspace: React.FC<ExamWorkspaceProps> = ({
 
   const answer = useCallback(
     (L: OptionLetter | '-', src: 'click' | 'key') => {
+      if (isReviewLocked) return;
       onUpdateRecord(examId, (r) => {
+        if (r.done) return r;
         const i = r.cur;
         const prev = r.a[i];
         let next: string = L;
@@ -163,12 +166,14 @@ export const ExamWorkspace: React.FC<ExamWorkspaceProps> = ({
         };
       });
     },
-    [examId, onUpdateRecord],
+    [examId, isReviewLocked, onUpdateRecord],
   );
 
   const toggleStrike = useCallback(
     (L: OptionLetter) => {
+      if (isReviewLocked) return;
       onUpdateRecord(examId, (r) => {
+        if (r.done) return r;
         const i = r.cur;
         const str = { ...(r.str || {}) };
         const cur = str[i] || '';
@@ -178,7 +183,7 @@ export const ExamWorkspace: React.FC<ExamWorkspaceProps> = ({
         return { ...r, str };
       });
     },
-    [examId, onUpdateRecord],
+    [examId, isReviewLocked, onUpdateRecord],
   );
 
   const jump = useCallback(
@@ -210,6 +215,7 @@ export const ExamWorkspace: React.FC<ExamWorkspaceProps> = ({
   };
 
   const toggleTimer = () => {
+    if (isReviewLocked) return;
     if (record.since) {
       onUpdateRecord(examId, (r) => ({ ...r, used: elapsed(r), since: 0 }));
     } else {
@@ -311,8 +317,10 @@ export const ExamWorkspace: React.FC<ExamWorkspaceProps> = ({
       };
 
       if (keyMap[low]) {
-        ev.preventDefault();
-        answer(keyMap[low], 'key');
+        if (!isReviewLocked) {
+          ev.preventDefault();
+          answer(keyMap[low], 'key');
+        }
       } else if (low === 'h') {
         ev.preventDefault();
         setHighlighterOn((v) => !v);
@@ -323,8 +331,10 @@ export const ExamWorkspace: React.FC<ExamWorkspaceProps> = ({
         ev.preventDefault();
         jump(record.cur - 1);
       } else if (ev.key === 'Backspace' || ev.key === 'Delete') {
-        ev.preventDefault();
-        answer('-', 'key');
+        if (!isReviewLocked) {
+          ev.preventDefault();
+          answer('-', 'key');
+        }
       } else if (low === 'm') {
         ev.preventDefault();
         toggleFlag();
@@ -332,7 +342,7 @@ export const ExamWorkspace: React.FC<ExamWorkspaceProps> = ({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [answer, jump, record.cur, toggleFlag]);
+  }, [answer, isReviewLocked, jump, record.cur, toggleFlag]);
 
   // Area breakdown calculations (when graded & bank loaded)
   const areaAnalysis = useMemo(() => {
@@ -491,21 +501,21 @@ export const ExamWorkspace: React.FC<ExamWorkspaceProps> = ({
               </p>
             </div>
 
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={toggleTimer}
-                className={`inline-flex min-h-[34px] cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${
-                  record.since
-                    ? 'border border-slate-300 bg-white text-slate-700 hover:border-[#1B3B5F] dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200'
-                    : 'bg-[#1B3B5F] text-white hover:bg-[#142D4A] dark:bg-[#8AB4E8] dark:text-[#0D1117]'
-                }`}
-              >
-                {record.since ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
-                {record.since ? 'Pausar' : record.used || record.done ? 'Seguir' : 'Empezar'}
-              </button>
+            {!isReviewLocked && (
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={toggleTimer}
+                  className={`inline-flex min-h-[34px] cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${
+                    record.since
+                      ? 'border border-slate-300 bg-white text-slate-700 hover:border-[#1B3B5F] dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200'
+                      : 'bg-[#1B3B5F] text-white hover:bg-[#142D4A] dark:bg-[#8AB4E8] dark:text-[#0D1117]'
+                  }`}
+                >
+                  {record.since ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
+                  {record.since ? 'Pausar' : record.used ? 'Seguir' : 'Empezar'}
+                </button>
 
-              {!record.done && (
                 <button
                   type="button"
                   onClick={handleFinish}
@@ -517,8 +527,8 @@ export const ExamWorkspace: React.FC<ExamWorkspaceProps> = ({
                 >
                   {endArm ? '¿Terminar? Toca otra vez' : 'Terminar'}
                 </button>
-              )}
-            </div>
+              </div>
+            )}
           </div>
 
           {/* Progress & Pace */}
@@ -738,8 +748,9 @@ export const ExamWorkspace: React.FC<ExamWorkspaceProps> = ({
                       {LETTERS.map((L) => {
                         const isSelected = curAns === L;
                         const isStruck = (record.str?.[curIdx] || '').includes(L);
-                        let optCls =
-                          'border-slate-200 bg-white hover:border-[#1B3B5F] dark:border-slate-700 dark:bg-[#141922] dark:hover:border-[#8AB4E8]';
+                        let optCls = isReviewLocked
+                          ? 'border-slate-200 bg-white dark:border-slate-800 dark:bg-[#141922]'
+                          : 'border-slate-200 bg-white hover:border-[#1B3B5F] dark:border-slate-700 dark:bg-[#141922] dark:hover:border-[#8AB4E8]';
                         let circleCls =
                           'border-[#1B3B5F] text-[#1B3B5F] dark:border-[#8AB4E8] dark:text-[#8AB4E8]';
 
@@ -753,6 +764,9 @@ export const ExamWorkspace: React.FC<ExamWorkspaceProps> = ({
                             optCls = 'border-red-600 bg-red-50/70 dark:border-red-500 dark:bg-red-950/35';
                             circleCls =
                               'border-red-600 bg-red-600 text-white dark:bg-red-500 dark:text-[#0D1117]';
+                          } else {
+                            optCls =
+                              'border-slate-200 bg-white opacity-75 dark:border-slate-800 dark:bg-[#141922]';
                           }
                         } else if (isSelected) {
                           optCls =
@@ -765,13 +779,16 @@ export const ExamWorkspace: React.FC<ExamWorkspaceProps> = ({
                           <div key={L} className="grid grid-cols-[minmax(0,1fr)_34px] gap-1.5">
                             <button
                               type="button"
+                              disabled={isReviewLocked}
                               onClick={() => answer(L, 'click')}
                               onContextMenu={(ev) => {
                                 ev.preventDefault();
-                                toggleStrike(L);
+                                if (!isReviewLocked) toggleStrike(L);
                               }}
                               aria-pressed={isSelected}
-                              className={`flex min-h-[44px] w-full cursor-pointer items-start gap-2.5 rounded-lg border p-2.5 text-left transition-colors ${optCls}`}
+                              className={`flex min-h-[44px] w-full items-start gap-2.5 rounded-lg border p-2.5 text-left transition-colors ${
+                                isReviewLocked ? 'cursor-default' : 'cursor-pointer'
+                              } ${optCls}`}
                             >
                               <span
                                 className={`mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-full border font-mono text-xs font-semibold ${circleCls}`}
@@ -788,13 +805,24 @@ export const ExamWorkspace: React.FC<ExamWorkspaceProps> = ({
                             </button>
                             <button
                               type="button"
+                              disabled={isReviewLocked}
                               onClick={() => toggleStrike(L)}
                               aria-pressed={isStruck}
-                              title={`Tachar alternativa ${L}`}
-                              className={`flex cursor-pointer items-center justify-center rounded-lg border font-mono text-sm ${
+                              title={
+                                isReviewLocked
+                                  ? `Alternativa ${L}`
+                                  : `Tachar alternativa ${L}`
+                              }
+                              className={`flex items-center justify-center rounded-lg border font-mono text-sm ${
+                                isReviewLocked
+                                  ? 'cursor-default opacity-60'
+                                  : 'cursor-pointer'
+                              } ${
                                 isStruck
                                   ? 'border-red-400 bg-red-50 text-red-700 dark:border-red-800 dark:bg-red-950/40 dark:text-red-400'
-                                  : 'border-slate-200 bg-slate-50 text-slate-400 hover:text-slate-700 dark:border-slate-800 dark:bg-slate-900'
+                                  : isReviewLocked
+                                    ? 'border-slate-200 bg-slate-50 text-slate-400 dark:border-slate-800 dark:bg-slate-900'
+                                    : 'border-slate-200 bg-slate-50 text-slate-400 hover:text-slate-700 dark:border-slate-800 dark:bg-slate-900'
                               }`}
                             >
                               ⊘
@@ -948,7 +976,9 @@ export const ExamWorkspace: React.FC<ExamWorkspaceProps> = ({
                 )}
 
                 <p className="mt-3 hidden text-[11px] text-slate-400 sm:block dark:text-slate-500">
-                  Teclado: A–D / 1–4 marcan · ← → navegan · M dudosa · H resaltador · Clic derecho tacha alternativa
+                  {isReviewLocked
+                    ? 'Teclado: ← → navegan · M dudosa · H resaltador'
+                    : 'Teclado: A–D / 1–4 marcan · ← → navegan · M dudosa · H resaltador · Clic derecho tacha alternativa'}
                 </p>
               </section>
 

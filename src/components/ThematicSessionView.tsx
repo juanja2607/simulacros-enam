@@ -97,10 +97,10 @@ export const ThematicSessionView: React.FC<ThematicSessionViewProps> = ({
     });
   };
 
+  const isOptionsLocked = isRevealed;
+
   const selectOption = (letter: OptionLetter) => {
-    if (isDone) return;
-    // In instant mode, once revealed lock the first committed choice to keep mastery accurate
-    if (session.config.feedbackMode === 'instant' && session.revealed[item.uid]) return;
+    if (isOptionsLocked) return;
 
     const nextAnswers = { ...session.answers };
     if (session.config.feedbackMode === 'exam' && nextAnswers[item.uid] === letter) {
@@ -122,6 +122,7 @@ export const ThematicSessionView: React.FC<ThematicSessionViewProps> = ({
   };
 
   const toggleStrike = (letter: OptionLetter) => {
+    if (isOptionsLocked) return;
     const curStr = session.struck[item.uid] || '';
     const nextStr = curStr.includes(letter) ? curStr.replace(letter, '') : curStr + letter;
     const nextMap = { ...session.struck };
@@ -201,9 +202,11 @@ export const ThematicSessionView: React.FC<ThematicSessionViewProps> = ({
       const map: Record<string, OptionLetter> = {
         a: 'A', b: 'B', c: 'C', d: 'D', '1': 'A', '2': 'B', '3': 'C', '4': 'D',
       };
-      if (map[k] && !isDone) {
-        ev.preventDefault();
-        selectOption(map[k]);
+      if (map[k]) {
+        if (!isOptionsLocked) {
+          ev.preventDefault();
+          selectOption(map[k]);
+        }
       } else if (ev.key === 'ArrowRight') {
         ev.preventDefault();
         goTo(session.cur + 1);
@@ -528,13 +531,16 @@ export const ThematicSessionView: React.FC<ThematicSessionViewProps> = ({
                   <div key={L} className="grid grid-cols-[minmax(0,1fr)_36px] gap-2">
                     <button
                       type="button"
+                      disabled={isOptionsLocked}
                       onClick={() => selectOption(L)}
                       onContextMenu={(ev) => {
                         ev.preventDefault();
-                        toggleStrike(L);
+                        if (!isOptionsLocked) toggleStrike(L);
                       }}
                       aria-pressed={isSelected}
-                      className={`flex min-h-[48px] w-full cursor-pointer items-start gap-3 rounded-lg border p-3 text-left transition-colors ${optStyle}`}
+                      className={`flex min-h-[48px] w-full items-start gap-3 rounded-lg border p-3 text-left transition-colors ${
+                        isOptionsLocked ? 'cursor-default' : 'cursor-pointer'
+                      } ${optStyle}`}
                     >
                       <span
                         className={`mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-full border font-mono text-xs font-semibold ${circleStyle}`}
@@ -551,13 +557,24 @@ export const ThematicSessionView: React.FC<ThematicSessionViewProps> = ({
                     </button>
                     <button
                       type="button"
+                      disabled={isOptionsLocked}
                       onClick={() => toggleStrike(L)}
                       aria-pressed={isStruck}
-                      title={`Tachar / descartar alternativa ${L}`}
-                      className={`flex cursor-pointer items-center justify-center rounded-lg border font-mono text-sm transition-colors ${
+                      title={
+                        isOptionsLocked
+                          ? `Alternativa ${L}`
+                          : `Tachar / descartar alternativa ${L}`
+                      }
+                      className={`flex items-center justify-center rounded-lg border font-mono text-sm transition-colors ${
+                        isOptionsLocked
+                          ? 'cursor-default opacity-60'
+                          : 'cursor-pointer'
+                      } ${
                         isStruck
                           ? 'border-red-300 bg-red-50 text-red-700 dark:border-red-800 dark:bg-red-950/40 dark:text-red-400'
-                          : 'border-slate-200 bg-slate-50 text-slate-400 hover:border-slate-300 hover:text-slate-700 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-500'
+                          : isOptionsLocked
+                            ? 'border-slate-200 bg-slate-50 text-slate-400 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-500'
+                            : 'border-slate-200 bg-slate-50 text-slate-400 hover:border-slate-300 hover:text-slate-700 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-500'
                       }`}
                     >
                       ⊘
@@ -661,7 +678,9 @@ export const ThematicSessionView: React.FC<ThematicSessionViewProps> = ({
             )}
 
             <p className="mt-4 hidden text-xs text-slate-400 sm:block dark:text-slate-500">
-              Atajos: A–D / 1–4 responden · ← → navegan · M marca dudosa · H resaltador · Clic derecho tacha alternativa
+              {isOptionsLocked
+                ? 'Atajos: ← → navegan · M marca dudosa · H resaltador'
+                : 'Atajos: A–D / 1–4 responden · ← → navegan · M marca dudosa · H resaltador · Clic derecho tacha alternativa'}
             </p>
           </section>
 

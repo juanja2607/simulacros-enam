@@ -1,4 +1,4 @@
-import { EXAMS, N } from '../data/exams';
+import { CLAVES, EXAMS, N } from '../data/exams';
 import {
   AreaCode,
   ExamStore,
@@ -50,9 +50,7 @@ export function normalizeMastery(rec: QuestionMasteryRecord): NormalizedMastery 
     typeof rec.streak === 'number' && rec.streak >= 0
       ? Math.round(rec.streak)
       : correct
-        ? hadError
-          ? 1
-          : 1
+        ? 1
         : 0;
   const lastCorrectDay =
     typeof rec.lastCorrectDay === 'string' && rec.lastCorrectDay
@@ -189,8 +187,38 @@ export function recordQuestionAttempt(
 }
 
 /**
+ * Ensures a correctly answered record that was marked doubtful is classified
+ * as 'reinforcing' (never 'mastered'), keeping existing error/attempt history.
+ */
+export function enforceDoubtfulReinforcing(
+  prev: QuestionMasteryRecord | undefined,
+  area: AreaCode,
+  ts: number,
+  bumpTs: boolean = false,
+): QuestionMasteryRecord {
+  if (!prev) {
+    return recordQuestionAttempt(undefined, area, true, ts, true);
+  }
+  const norm = normalizeMastery(prev);
+  if (!norm.correct) {
+    return prev;
+  }
+  return {
+    area: norm.area,
+    correct: true,
+    ts: bumpTs ? Math.max(norm.ts, ts) : norm.ts,
+    firstCorrect: norm.firstCorrect,
+    attempts: norm.attempts,
+    misses: norm.misses,
+    hadError: true,
+    streak: 1,
+    lastCorrectDay: norm.lastCorrectDay || localDayKey(ts),
+  };
+}
+
+/**
  * Builds the unified mastery map across both thematicStore.questionOutcomes
- * and any previously finished Simulacros that predate mastery tracking.
+ * and any previously finished Simulacros / thematic reviews.
  */
 export function buildUnifiedMasteryMap(
   examStore: ExamStore,
@@ -228,20 +256,44 @@ export function buildUnifiedMasteryMap(
       if (!existing) {
         const rec = recordQuestionAttempt(undefined, qData.a, isCorrect, r.done, isDoubtful);
         map.set(uid, normalizeMastery(rec));
-      } else if (isDoubtful && existing.correct && !existing.hadError && existing.ts <= r.done) {
-        map.set(uid, normalizeMastery({ ...existing, hadError: true, streak: 1 }));
+      } else if (isDoubtful && existing.correct && existing.level === 'mastered' && existing.ts <= r.done) {
+        map.set(uid, normalizeMastery(enforceDoubtfulReinforcing(existing, qData.a, r.done)));
       }
     }
   }
 
   // 3. Ensure previously finished thematic sessions with doubtful correct answers also show as reinforcing
   for (const h of thematicStore.history || []) {
-    if (h.isDemo || !h.snapshot?.flagged) continue;
-    for (const [uid, isFlagged] of Object.entries(h.snapshot.flagged)) {
+    if (h.isDemo || !h.snapshot) continue;
+    const flagged = h.snapshot.flagged || {};
+    const answers = h.snapshot.answers || {};
+
+    for (const [uid, isFlagged] of Object.entries(flagged)) {
       if (!isFlagged) continue;
       const existing = map.get(uid);
-      if (existing && existing.correct && !existing.hadError && existing.ts <= h.finishedAt) {
-        map.set(uid, normalizeMastery({ ...existing, hadError: true, streak: 1 }));
+      if (existing) {
+        if (existing.correct && existing.level === 'mastered' && existing.ts <= h.finishedAt) {
+          map.set(
+            uid,
+            normalizeMastery(enforceDoubtfulReinforcing(existing, existing.area, h.finishedAt)),
+          );
+        }
+      } else {
+        const ans = answers[uid];
+        const [exId, qStr] = uid.split(':');
+        const qNum = Number(qStr);
+        const qData = banks[exId]?.[qStr];
+        const keyChar = qData?.k || (qNum >= 1 ? CLAVES[exId]?.k?.[qNum - 1] : undefined);
+        if (ans && qData && keyChar && keyChar !== 'X') {
+          const rec = recordQuestionAttempt(
+            undefined,
+            qData.a,
+            ans === keyChar,
+            h.finishedAt,
+            true,
+          );
+          map.set(uid, normalizeMastery(rec));
+        }
       }
     }
   }
@@ -266,9 +318,14 @@ export function mergeQuestionOutcomes(
     }
     const localNorm = normalizeMastery(localRec);
     const cloudNorm = normalizeMastery(cloudRec);
+    const sameVersion = cloudNorm.ts === localNorm.ts && cloudNorm.attempts === localNorm.attempts;
+    const localHasStricterState =
+      sameVersion && localNorm.level !== 'mastered' && cloudNorm.level === 'mastered';
+
     if (
-      cloudNorm.ts > localNorm.ts ||
-      (cloudNorm.ts === localNorm.ts && cloudNorm.attempts >= localNorm.attempts)
+      !localHasStricterState &&
+      (cloudNorm.ts > localNorm.ts ||
+        (cloudNorm.ts === localNorm.ts && cloudNorm.attempts >= localNorm.attempts))
     ) {
       merged[uid] = cloudRec;
     }
