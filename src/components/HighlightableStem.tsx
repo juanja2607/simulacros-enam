@@ -319,6 +319,78 @@ function buildPreviewRange(
   return end > start ? { start, end } : null;
 }
 
+function getGlobalOffsetFromNode(
+  container: HTMLElement,
+  node: Node,
+  offset: number,
+  textLen: number,
+): number | null {
+  if (node === container) {
+    if (offset >= container.childNodes.length) return textLen;
+    const child = container.childNodes[offset] as HTMLElement | undefined;
+    const segStart = child?.dataset?.segStart;
+    return segStart !== undefined ? Number(segStart) : 0;
+  }
+
+  if (node.nodeType === Node.TEXT_NODE) {
+    const parent = node.parentElement;
+    if (!parent || !container.contains(parent)) return null;
+    const segStart = parent.dataset.segStart;
+    if (segStart === undefined) return null;
+    return Math.min(textLen, Number(segStart) + offset);
+  }
+
+  if (node.nodeType === Node.ELEMENT_NODE) {
+    const el = node as HTMLElement;
+    if (!container.contains(el)) return null;
+    const segStart = el.dataset.segStart;
+    if (segStart !== undefined) {
+      const base = Number(segStart);
+      return offset > 0 ? Math.min(textLen, base + (el.textContent?.length || 0)) : base;
+    }
+  }
+
+  return null;
+}
+
+function extractSelectionRangeFromWindow(
+  container: HTMLElement,
+  text: string,
+): HighlightRange | null {
+  const sel = window.getSelection();
+  if (!sel || sel.isCollapsed || sel.rangeCount === 0) return null;
+
+  const range = sel.getRangeAt(0);
+  if (
+    !container.contains(range.startContainer) &&
+    !container.contains(range.endContainer) &&
+    !range.intersectsNode(container)
+  ) {
+    return null;
+  }
+
+  const rawStart = container.contains(range.startContainer)
+    ? getGlobalOffsetFromNode(container, range.startContainer, range.startOffset, text.length)
+    : (container.compareDocumentPosition(range.startContainer) & Node.DOCUMENT_POSITION_PRECEDING)
+      ? 0
+      : null;
+
+  const rawEnd = container.contains(range.endContainer)
+    ? getGlobalOffsetFromNode(container, range.endContainer, range.endOffset, text.length)
+    : (container.compareDocumentPosition(range.endContainer) & Node.DOCUMENT_POSITION_FOLLOWING)
+      ? text.length
+      : null;
+
+  sel.removeAllRanges();
+  if (rawStart === null || rawEnd === null || rawEnd <= rawStart) return null;
+
+  let start = rawStart;
+  let end = rawEnd;
+  while (start < end && /\s/.test(text[start])) start++;
+  while (end > start && /\s/.test(text[end - 1])) end--;
+  return end > start ? { start, end } : null;
+}
+
 /* ---------- Highlighter Toggle Switch ---------- */
 
 interface HighlighterSwitchProps {
@@ -404,9 +476,10 @@ interface TextSegment {
   highlighted: boolean;
 }
 
-interface DragState {
-  pointerId: number;
-  pointerType: string;
+interface ActiveGesture {
+  kind: 'touch' | 'pointer';
+  id: number;
+  isTouchLike: boolean;
   startX: number;
   startY: number;
   anchorOffset: number;
@@ -424,11 +497,11 @@ export const HighlightableStem: React.FC<HighlightableStemProps> = ({
   className = '',
 }) => {
   const containerRef = useRef<HTMLParagraphElement>(null);
-  const dragRef = useRef<DragState | null>(null);
+  const gestureRef = useRef<ActiveGesture | null>(null);
   const [previewRange, setPreviewRange] = useState<HighlightRange | null>(null);
 
   useEffect(() => {
-    dragRef.current = null;
+    gestureRef.current = null;
     setPreviewRange(null);
   }, [enabled, text]);
 
@@ -485,9 +558,154 @@ export const HighlightableStem: React.FC<HighlightableStemProps> = ({
     [normalized, onChange, text.length],
   );
 
+  const finalizeTapOrDrag = useCallback(
+    (
+      gesture: ActiveGesture,
+      clientX: number,
+      clientY: number,
+      isCancel: boolean,
+    ) => {
+      const container = containerRef.current;
+      if (!enabled || !container) return;
+
+      // Also support any native Selection range if present (extract & clear immediately)
+      const windowRange = extractSelectionRangeFromWindow(container, text);
+      if (windowRange) {
+        commitRange(windowRange);
+        return;
+      }
+
+      if (gesture.moved && gesture.preview && gesture.preview.end > gesture.preview.start) {
+        commitRange(gesture.preview);
+        return;
+      }
+
+      if (isCancel) return;
+
+      // Single tap / click: toggle clicked existing highlighted span or highlight tapped word
+      if (gesture.anchorDistancePx > 16) return;
+
+      const hitEl = document.elementFromPoint(clientX, clientY) as HTMLElement | null;
+      const highlightEl = hitEl?.closest('span[data-highlighted="true"]') as HTMLElement | null;
+      if (highlightEl && container.contains(highlightEl)) {
+        const segStart = Number(highlightEl.dataset.segStart);
+        const hit = normalized.find((r) => r.start === segStart);
+        if (hit) {
+          onChange(removeHighlightRange(normalized, hit));
+          return;
+        }
+      }
+
+      const existing = normalized.find(
+        (r) => r.start <= gesture.anchorOffset && gesture.anchorOffset < r.end,
+      );
+      if (existing) {
+        onChange(removeHighlightRange(normalized, existing));
+        return;
+      }
+
+      const wordRange = findWordBoundsAt(text, gesture.anchorOffset);
+      if (wordRange) {
+        commitRange(wordRange);
+      }
+    },
+    [commitRange, enabled, normalized, onChange, text],
+  );
+
+  /* ---------- Mobile Touch Handlers (onTouchStart / onTouchMove / onTouchEnd) ---------- */
+
+  const handleTouchStart = useCallback(
+    (ev: React.TouchEvent<HTMLParagraphElement>) => {
+      if (!enabled) return;
+      const touch = ev.touches[0];
+      const container = containerRef.current;
+      if (!touch || !container) return;
+
+      const hit = findCharHitAtPoint(container, touch.clientX, touch.clientY, true);
+      if (!hit) return;
+
+      gestureRef.current = {
+        kind: 'touch',
+        id: touch.identifier,
+        isTouchLike: true,
+        startX: touch.clientX,
+        startY: touch.clientY,
+        anchorOffset: hit.offset,
+        anchorCaret: hit.caret,
+        anchorDistancePx: hit.minDistancePx,
+        moved: false,
+        preview: null,
+      };
+    },
+    [enabled],
+  );
+
+  const handleTouchMove = useCallback(
+    (ev: React.TouchEvent<HTMLParagraphElement>) => {
+      const gesture = gestureRef.current;
+      if (!enabled || !gesture || gesture.kind !== 'touch') return;
+      const container = containerRef.current;
+      if (!container) return;
+
+      let touch: React.Touch | null = null;
+      for (let i = 0; i < ev.touches.length; i++) {
+        if (ev.touches[i].identifier === gesture.id) {
+          touch = ev.touches[i];
+          break;
+        }
+      }
+      if (!touch) return;
+
+      const dist = Math.hypot(touch.clientX - gesture.startX, touch.clientY - gesture.startY);
+      if (!gesture.moved && dist < 7) return;
+      gesture.moved = true;
+
+      const hit = findCharHitAtPoint(container, touch.clientX, touch.clientY, true);
+      if (!hit) return;
+
+      const nextPreview = buildPreviewRange(
+        text,
+        gesture.anchorOffset,
+        hit.offset,
+        gesture.anchorCaret,
+        hit.caret,
+        true,
+      );
+      const prev = gesture.preview;
+      if (prev?.start !== nextPreview?.start || prev?.end !== nextPreview?.end) {
+        gesture.preview = nextPreview;
+        setPreviewRange(nextPreview);
+      }
+    },
+    [enabled, text],
+  );
+
+  const finishTouchInteraction = useCallback(
+    (ev: React.TouchEvent<HTMLParagraphElement>, isCancel: boolean) => {
+      const gesture = gestureRef.current;
+      if (!gesture || gesture.kind !== 'touch') return;
+
+      let touch: React.Touch | null = null;
+      for (let i = 0; i < ev.changedTouches.length; i++) {
+        if (ev.changedTouches[i].identifier === gesture.id) {
+          touch = ev.changedTouches[i];
+          break;
+        }
+      }
+      if (!touch) return;
+
+      gestureRef.current = null;
+      setPreviewRange(null);
+      finalizeTapOrDrag(gesture, touch.clientX, touch.clientY, isCancel);
+    },
+    [finalizeTapOrDrag],
+  );
+
+  /* ---------- Desktop Mouse / Pen Handlers ---------- */
+
   const handlePointerDown = useCallback(
     (ev: React.PointerEvent<HTMLParagraphElement>) => {
-      if (!enabled || !ev.isPrimary) return;
+      if (!enabled || !ev.isPrimary || ev.pointerType === 'touch') return;
       if (ev.pointerType === 'mouse' && ev.button !== 0) return;
       const container = containerRef.current;
       if (!container) return;
@@ -501,9 +719,10 @@ export const HighlightableStem: React.FC<HighlightableStemProps> = ({
         // Ignore if pointer capture is unavailable
       }
 
-      dragRef.current = {
-        pointerId: ev.pointerId,
-        pointerType: ev.pointerType,
+      gestureRef.current = {
+        kind: 'pointer',
+        id: ev.pointerId,
+        isTouchLike: ev.pointerType !== 'mouse',
         startX: ev.clientX,
         startY: ev.clientY,
         anchorOffset: hit.offset,
@@ -518,30 +737,38 @@ export const HighlightableStem: React.FC<HighlightableStemProps> = ({
 
   const handlePointerMove = useCallback(
     (ev: React.PointerEvent<HTMLParagraphElement>) => {
-      const drag = dragRef.current;
-      if (!enabled || !drag || drag.pointerId !== ev.pointerId) return;
+      const gesture = gestureRef.current;
+      if (
+        !enabled ||
+        !gesture ||
+        gesture.kind !== 'pointer' ||
+        gesture.id !== ev.pointerId ||
+        ev.pointerType === 'touch'
+      ) {
+        return;
+      }
       const container = containerRef.current;
       if (!container) return;
 
-      const dist = Math.hypot(ev.clientX - drag.startX, ev.clientY - drag.startY);
-      const threshold = drag.pointerType === 'mouse' ? 4 : 7;
-      if (!drag.moved && dist < threshold) return;
-      drag.moved = true;
+      const dist = Math.hypot(ev.clientX - gesture.startX, ev.clientY - gesture.startY);
+      const threshold = gesture.isTouchLike ? 7 : 4;
+      if (!gesture.moved && dist < threshold) return;
+      gesture.moved = true;
 
       const hit = findCharHitAtPoint(container, ev.clientX, ev.clientY, true);
       if (!hit) return;
 
       const nextPreview = buildPreviewRange(
         text,
-        drag.anchorOffset,
+        gesture.anchorOffset,
         hit.offset,
-        drag.anchorCaret,
+        gesture.anchorCaret,
         hit.caret,
-        drag.pointerType !== 'mouse',
+        gesture.isTouchLike,
       );
-      const prev = drag.preview;
+      const prev = gesture.preview;
       if (prev?.start !== nextPreview?.start || prev?.end !== nextPreview?.end) {
-        drag.preview = nextPreview;
+        gesture.preview = nextPreview;
         setPreviewRange(nextPreview);
       }
     },
@@ -550,9 +777,16 @@ export const HighlightableStem: React.FC<HighlightableStemProps> = ({
 
   const finishPointerInteraction = useCallback(
     (ev: React.PointerEvent<HTMLParagraphElement>, isCancel: boolean) => {
-      const drag = dragRef.current;
-      if (!drag || drag.pointerId !== ev.pointerId) return;
-      dragRef.current = null;
+      const gesture = gestureRef.current;
+      if (
+        !gesture ||
+        gesture.kind !== 'pointer' ||
+        gesture.id !== ev.pointerId ||
+        ev.pointerType === 'touch'
+      ) {
+        return;
+      }
+      gestureRef.current = null;
       setPreviewRange(null);
 
       const container = containerRef.current;
@@ -566,48 +800,18 @@ export const HighlightableStem: React.FC<HighlightableStemProps> = ({
         }
       }
 
-      if (!enabled) return;
-
-      if (drag.moved && drag.preview && drag.preview.end > drag.preview.start) {
-        commitRange(drag.preview);
-        return;
-      }
-
-      if (isCancel) return;
-
-      // Single tap / click: toggle clicked existing mark or highlight tapped word
-      if (drag.anchorDistancePx > 16) return;
-
-      const hitEl = document.elementFromPoint(ev.clientX, ev.clientY) as HTMLElement | null;
-      const markEl = hitEl?.closest('mark[data-seg-start]') as HTMLElement | null;
-      if (markEl && container?.contains(markEl)) {
-        const segStart = Number(markEl.dataset.segStart);
-        const hit = normalized.find((r) => r.start === segStart);
-        if (hit) {
-          onChange(removeHighlightRange(normalized, hit));
-          return;
-        }
-      }
-
-      const existing = normalized.find(
-        (r) => r.start <= drag.anchorOffset && drag.anchorOffset < r.end,
-      );
-      if (existing) {
-        onChange(removeHighlightRange(normalized, existing));
-        return;
-      }
-
-      const wordRange = findWordBoundsAt(text, drag.anchorOffset);
-      if (wordRange) {
-        commitRange(wordRange);
-      }
+      finalizeTapOrDrag(gesture, ev.clientX, ev.clientY, isCancel);
     },
-    [commitRange, enabled, normalized, onChange, text],
+    [finalizeTapOrDrag],
   );
 
   return (
     <p
       ref={containerRef}
+      onTouchStart={handleTouchStart}
+      onTouchMove={handleTouchMove}
+      onTouchEnd={(ev) => finishTouchInteraction(ev, false)}
+      onTouchCancel={(ev) => finishTouchInteraction(ev, true)}
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={(ev) => finishPointerInteraction(ev, false)}
@@ -621,16 +825,17 @@ export const HighlightableStem: React.FC<HighlightableStemProps> = ({
     >
       {segments.map((seg) =>
         seg.highlighted ? (
-          <mark
+          <span
             key={seg.start}
             data-seg-start={seg.start}
+            data-highlighted="true"
             title={enabled ? 'Toca o haz clic para quitar resaltado' : undefined}
-            className={`box-decoration-clone rounded-[3px] bg-[#FFE838] px-[1px] text-[#141A22] dark:bg-[#FDE047] dark:text-[#111827] ${
-              enabled ? 'cursor-pointer transition-colors hover:bg-[#FFD000] dark:hover:bg-[#FACC15]' : ''
+            className={`box-decoration-clone rounded-[3px] bg-yellow-200 px-[1px] text-slate-900 dark:bg-yellow-400/90 dark:text-slate-950 ${
+              enabled ? 'cursor-pointer transition-colors hover:bg-yellow-300 dark:hover:bg-yellow-300' : ''
             }`}
           >
             {seg.text}
-          </mark>
+          </span>
         ) : (
           <span key={seg.start} data-seg-start={seg.start}>
             {seg.text}
