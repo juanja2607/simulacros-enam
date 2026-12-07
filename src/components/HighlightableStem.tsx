@@ -1,4 +1,4 @@
-import React, { useCallback, useMemo, useRef } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Eraser, Highlighter } from 'lucide-react';
 
 export interface HighlightRange {
@@ -7,16 +7,6 @@ export interface HighlightRange {
 }
 
 export type StemHighlightsMap = Record<string, HighlightRange[]>;
-
-interface CaretPositionLike {
-  offsetNode: Node;
-  offset: number;
-}
-
-interface CaretLookupDoc {
-  caretPositionFromPoint?: (x: number, y: number) => CaretPositionLike | null;
-  caretRangeFromPoint?: (x: number, y: number) => Range | null;
-}
 
 /* ---------- Pure range helpers ---------- */
 
@@ -123,7 +113,7 @@ export function pruneOtherSessionHighlights(prefix: string, keepKey: string): vo
   }
 }
 
-/* ---------- Word boundary detection for clinical Spanish stems ---------- */
+/* ---------- Word boundary & geometric hit-testing helpers ---------- */
 
 const LEADING_TRIM_RE = /^[([{"'«¿¡\s]+/;
 const TRAILING_TRIM_RE = /[.,;:!?)\]}"'»\s]+$/;
@@ -156,58 +146,177 @@ function findWordBoundsAt(text: string, rawOffset: number): HighlightRange | nul
   return { start, end };
 }
 
-function getGlobalOffset(
-  container: HTMLElement,
-  node: Node,
-  offset: number,
-  textLen: number,
-): number | null {
-  if (node === container) {
-    if (offset >= container.childNodes.length) return textLen;
-    const child = container.childNodes[offset] as HTMLElement | undefined;
-    const segStart = child?.dataset?.segStart;
-    return segStart !== undefined ? Number(segStart) : 0;
-  }
+function distToRect(x: number, y: number, r: DOMRect): number {
+  const dx = x < r.left ? r.left - x : x > r.right ? x - r.right : 0;
+  const dy = y < r.top ? r.top - y : y > r.bottom ? y - r.bottom : 0;
+  return dy * 1000 + dx;
+}
 
-  if (node.nodeType === Node.TEXT_NODE) {
-    const parent = node.parentElement;
-    if (!parent || !container.contains(parent)) return null;
-    const segStart = parent.dataset.segStart;
-    if (segStart === undefined) return null;
-    return Math.min(textLen, Number(segStart) + offset);
+function getCharRect(rng: Range, textNode: Text, idx: number): DOMRect | null {
+  rng.setStart(textNode, idx);
+  rng.setEnd(textNode, idx + 1);
+  const rects = rng.getClientRects();
+  for (let i = 0; i < rects.length; i++) {
+    const r = rects[i];
+    if (r.width > 0 || r.height > 0) return r;
   }
-
-  if (node.nodeType === Node.ELEMENT_NODE) {
-    const el = node as HTMLElement;
-    if (!container.contains(el)) return null;
-    const segStart = el.dataset.segStart;
-    if (segStart !== undefined) {
-      const base = Number(segStart);
-      return offset > 0 ? Math.min(textLen, base + (el.textContent?.length || 0)) : base;
-    }
-  }
-
   return null;
 }
 
-function resolveBoundaryOffset(
+/**
+ * Resolves the character offset inside `container` at viewport coordinates `(clientX, clientY)`
+ * purely via DOM Range client rects so it works identically on iOS Safari, Android Chrome,
+ * and desktop browsers even when `user-select: none` is active.
+ */
+function findCharHitAtPoint(
   container: HTMLElement,
-  node: Node,
-  offset: number,
-  textLen: number,
-  edge: 'start' | 'end',
-): number | null {
-  if (container.contains(node)) {
-    return getGlobalOffset(container, node, offset, textLen);
+  clientX: number,
+  clientY: number,
+  clampToContainer: boolean,
+): { offset: number; caret: number; minDistancePx: number } | null {
+  const containerRect = container.getBoundingClientRect();
+  if (containerRect.width === 0 || containerRect.height === 0) return null;
+
+  const lookupX = clampToContainer
+    ? Math.min(containerRect.right - 2, Math.max(containerRect.left + 2, clientX))
+    : clientX;
+  const lookupY = clampToContainer
+    ? Math.min(containerRect.bottom - 4, Math.max(containerRect.top + 4, clientY))
+    : clientY;
+
+  const rng = document.createRange();
+  let bestNode: Text | null = null;
+  let bestSegStart = 0;
+  let bestNodeScore = Infinity;
+
+  const children = container.children;
+  for (let i = 0; i < children.length; i++) {
+    const el = children[i] as HTMLElement;
+    const segStartRaw = el.dataset?.segStart;
+    if (segStartRaw === undefined) continue;
+    const textNode = el.firstChild;
+    if (!textNode || textNode.nodeType !== Node.TEXT_NODE) continue;
+    const len = textNode.textContent?.length || 0;
+    if (len === 0) continue;
+
+    rng.selectNodeContents(textNode);
+    const rects = rng.getClientRects();
+    for (let j = 0; j < rects.length; j++) {
+      const r = rects[j];
+      if (r.width === 0 && r.height === 0) continue;
+      const score = distToRect(lookupX, lookupY, r);
+      if (score < bestNodeScore) {
+        bestNodeScore = score;
+        bestNode = textNode as Text;
+        bestSegStart = Number(segStartRaw);
+      }
+    }
   }
-  const pos = container.compareDocumentPosition(node);
-  if (edge === 'start') {
-    if (pos & Node.DOCUMENT_POSITION_PRECEDING) return 0;
-    return null;
-  } else {
-    if (pos & Node.DOCUMENT_POSITION_FOLLOWING) return textLen;
-    return null;
+
+  if (!bestNode) return null;
+  const len = bestNode.textContent?.length || 0;
+  if (len === 0) return null;
+
+  // Binary search in reading order (top-to-bottom, left-to-right) inside the matched text node
+  let lo = 0;
+  let hi = len - 1;
+  while (hi - lo > 4) {
+    let mid = (lo + hi) >> 1;
+    let r = getCharRect(rng, bestNode, mid);
+    if (!r) {
+      // Skip collapsed/newline chars to find a measurable character within [lo, hi]
+      let probe = mid + 1;
+      while (probe <= hi && !r) {
+        r = getCharRect(rng, bestNode, probe);
+        if (r) mid = probe;
+        probe++;
+      }
+      if (!r) {
+        probe = mid - 1;
+        while (probe >= lo && !r) {
+          r = getCharRect(rng, bestNode, probe);
+          if (r) mid = probe;
+          probe--;
+        }
+      }
+      if (!r) break;
+    }
+
+    if (lookupY < r.top - 2) {
+      hi = Math.max(lo, mid - 1);
+    } else if (lookupY > r.bottom + 2) {
+      lo = Math.min(hi, mid + 1);
+    } else if (lookupX < r.left) {
+      hi = Math.max(lo, mid - 1);
+    } else if (lookupX > r.right) {
+      lo = Math.min(hi, mid + 1);
+    } else {
+      lo = mid;
+      hi = mid;
+      break;
+    }
   }
+
+  const scanStart = Math.max(0, lo - 3);
+  const scanEnd = Math.min(len - 1, hi + 3);
+  let bestLocal = lo;
+  let bestScore = Infinity;
+  let bestEuclidean = Infinity;
+  let bestRect: DOMRect | null = null;
+
+  for (let idx = scanStart; idx <= scanEnd; idx++) {
+    const r = getCharRect(rng, bestNode, idx);
+    if (!r) continue;
+    const score = distToRect(lookupX, lookupY, r);
+    const dx = lookupX < r.left ? r.left - lookupX : lookupX > r.right ? lookupX - r.right : 0;
+    const dy = lookupY < r.top ? r.top - lookupY : lookupY > r.bottom ? lookupY - r.bottom : 0;
+    const euclid = Math.hypot(dx, dy);
+    if (score < bestScore) {
+      bestScore = score;
+      bestLocal = idx;
+      bestEuclidean = euclid;
+      bestRect = r;
+    }
+  }
+
+  const offset = bestSegStart + bestLocal;
+  const afterHalf = bestRect ? lookupX >= bestRect.left + bestRect.width * 0.45 : false;
+  return {
+    offset,
+    caret: afterHalf ? offset + 1 : offset,
+    minDistancePx: bestEuclidean,
+  };
+}
+
+function buildPreviewRange(
+  text: string,
+  anchorOffset: number,
+  curOffset: number,
+  anchorCaret: number,
+  curCaret: number,
+  snapToWords: boolean,
+): HighlightRange | null {
+  if (snapToWords) {
+    let s = Math.min(anchorOffset, curOffset);
+    let e = Math.min(text.length, Math.max(anchorOffset, curOffset) + 1);
+    while (s < e && /\s/.test(text[s])) s++;
+    while (e > s && /\s/.test(text[e - 1])) e--;
+    if (e <= s) {
+      return findWordBoundsAt(text, anchorOffset);
+    }
+    const wStart = findWordBoundsAt(text, s);
+    const wEnd = findWordBoundsAt(text, Math.max(s, e - 1));
+    const snappedStart = wStart ? Math.min(s, wStart.start) : s;
+    const snappedEnd = wEnd ? Math.max(e, wEnd.end) : e;
+    return snappedEnd > snappedStart ? { start: snappedStart, end: snappedEnd } : null;
+  }
+
+  // Exact caret drag for mouse, trimming accidental outer whitespace
+  let start = Math.min(anchorCaret, curCaret);
+  let end = Math.max(anchorCaret, curCaret);
+  while (start < end && /\s/.test(text[start])) start++;
+  while (end > start && /\s/.test(text[end - 1])) end--;
+  return end > start ? { start, end } : null;
 }
 
 /* ---------- Highlighter Toggle Switch ---------- */
@@ -234,7 +343,7 @@ export const HighlighterSwitch: React.FC<HighlighterSwitchProps> = ({
         onClick={onToggle}
         title={
           enabled
-            ? 'Resaltador activo: haz clic en una palabra o arrastra sobre el enunciado (tecla H)'
+            ? 'Resaltador activo: toca una palabra o desliza sobre el enunciado para resaltar (tecla H)'
             : 'Activar resaltador amarillo para el enunciado (tecla H)'
         }
         className={`inline-flex cursor-pointer items-center gap-2 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
@@ -295,6 +404,18 @@ interface TextSegment {
   highlighted: boolean;
 }
 
+interface DragState {
+  pointerId: number;
+  pointerType: string;
+  startX: number;
+  startY: number;
+  anchorOffset: number;
+  anchorCaret: number;
+  anchorDistancePx: number;
+  moved: boolean;
+  preview: HighlightRange | null;
+}
+
 export const HighlightableStem: React.FC<HighlightableStemProps> = ({
   text,
   ranges,
@@ -303,15 +424,28 @@ export const HighlightableStem: React.FC<HighlightableStemProps> = ({
   className = '',
 }) => {
   const containerRef = useRef<HTMLParagraphElement>(null);
-  const lastDragAtRef = useRef<number>(0);
+  const dragRef = useRef<DragState | null>(null);
+  const [previewRange, setPreviewRange] = useState<HighlightRange | null>(null);
+
+  useEffect(() => {
+    dragRef.current = null;
+    setPreviewRange(null);
+  }, [enabled, text]);
 
   const normalized = useMemo(() => normalizeRanges(ranges, text.length), [ranges, text.length]);
+
+  const displayRanges = useMemo(() => {
+    if (!previewRange || previewRange.end <= previewRange.start) return normalized;
+    return isRangeFullyHighlighted(normalized, previewRange)
+      ? removeHighlightRange(normalized, previewRange)
+      : addHighlightRange(normalized, previewRange, text.length);
+  }, [normalized, previewRange, text.length]);
 
   const segments = useMemo<TextSegment[]>(() => {
     if (!text) return [];
     const out: TextSegment[] = [];
     let cursor = 0;
-    for (const r of normalized) {
+    for (const r of displayRanges) {
       if (r.start > cursor) {
         out.push({
           start: cursor,
@@ -337,88 +471,116 @@ export const HighlightableStem: React.FC<HighlightableStemProps> = ({
       });
     }
     return out;
-  }, [text, normalized]);
+  }, [text, displayRanges]);
 
-  const applySelectionIfAny = useCallback(() => {
-    if (!enabled) return false;
-    const container = containerRef.current;
-    if (!container) return false;
-    const sel = window.getSelection();
-    if (!sel || sel.isCollapsed || sel.rangeCount === 0) return false;
+  const commitRange = useCallback(
+    (target: HighlightRange) => {
+      if (target.end <= target.start) return;
+      if (isRangeFullyHighlighted(normalized, target)) {
+        onChange(removeHighlightRange(normalized, target));
+      } else {
+        onChange(addHighlightRange(normalized, target, text.length));
+      }
+    },
+    [normalized, onChange, text.length],
+  );
 
-    const range = sel.getRangeAt(0);
-    // Ensure selection intersects the stem container
-    if (
-      !container.contains(range.startContainer) &&
-      !container.contains(range.endContainer) &&
-      !range.intersectsNode(container)
-    ) {
-      return false;
-    }
-
-    const rawStart = resolveBoundaryOffset(
-      container,
-      range.startContainer,
-      range.startOffset,
-      text.length,
-      'start',
-    );
-    const rawEnd = resolveBoundaryOffset(
-      container,
-      range.endContainer,
-      range.endOffset,
-      text.length,
-      'end',
-    );
-
-    if (rawStart === null || rawEnd === null || rawEnd <= rawStart) return false;
-
-    // Trim accidental leading/trailing whitespace from drag selection
-    let start = rawStart;
-    let end = rawEnd;
-    while (start < end && /\s/.test(text[start])) start++;
-    while (end > start && /\s/.test(text[end - 1])) end--;
-
-    sel.removeAllRanges();
-    lastDragAtRef.current = Date.now();
-
-    if (end <= start) return true;
-
-    const target: HighlightRange = { start, end };
-    if (isRangeFullyHighlighted(normalized, target)) {
-      onChange(removeHighlightRange(normalized, target));
-    } else {
-      onChange(addHighlightRange(normalized, target, text.length));
-    }
-    return true;
-  }, [enabled, normalized, onChange, text]);
-
-  const handleMouseUp = useCallback(() => {
-    applySelectionIfAny();
-  }, [applySelectionIfAny]);
-
-  const handleTouchEnd = useCallback(() => {
-    if (!enabled) return;
-    window.setTimeout(() => {
-      applySelectionIfAny();
-    }, 0);
-  }, [applySelectionIfAny, enabled]);
-
-  const handleClick = useCallback(
-    (ev: React.MouseEvent<HTMLParagraphElement>) => {
-      if (!enabled) return;
-      if (Date.now() - lastDragAtRef.current < 260) return;
-
-      const sel = window.getSelection();
-      if (sel && !sel.isCollapsed) return;
-
+  const handlePointerDown = useCallback(
+    (ev: React.PointerEvent<HTMLParagraphElement>) => {
+      if (!enabled || !ev.isPrimary) return;
+      if (ev.pointerType === 'mouse' && ev.button !== 0) return;
       const container = containerRef.current;
       if (!container) return;
 
-      // 1. If the user clicked directly on an existing yellow highlight, remove that span
-      const targetEl = ev.target as HTMLElement | null;
-      const markEl = targetEl?.closest('mark[data-seg-start]') as HTMLElement | null;
-      if (markEl && container.contains(markEl)) {
+      const hit = findCharHitAtPoint(container, ev.clientX, ev.clientY, true);
+      if (!hit) return;
+
+      try {
+        container.setPointerCapture(ev.pointerId);
+      } catch {
+        // Ignore if pointer capture is unavailable
+      }
+
+      dragRef.current = {
+        pointerId: ev.pointerId,
+        pointerType: ev.pointerType,
+        startX: ev.clientX,
+        startY: ev.clientY,
+        anchorOffset: hit.offset,
+        anchorCaret: hit.caret,
+        anchorDistancePx: hit.minDistancePx,
+        moved: false,
+        preview: null,
+      };
+    },
+    [enabled],
+  );
+
+  const handlePointerMove = useCallback(
+    (ev: React.PointerEvent<HTMLParagraphElement>) => {
+      const drag = dragRef.current;
+      if (!enabled || !drag || drag.pointerId !== ev.pointerId) return;
+      const container = containerRef.current;
+      if (!container) return;
+
+      const dist = Math.hypot(ev.clientX - drag.startX, ev.clientY - drag.startY);
+      const threshold = drag.pointerType === 'mouse' ? 4 : 7;
+      if (!drag.moved && dist < threshold) return;
+      drag.moved = true;
+
+      const hit = findCharHitAtPoint(container, ev.clientX, ev.clientY, true);
+      if (!hit) return;
+
+      const nextPreview = buildPreviewRange(
+        text,
+        drag.anchorOffset,
+        hit.offset,
+        drag.anchorCaret,
+        hit.caret,
+        drag.pointerType !== 'mouse',
+      );
+      const prev = drag.preview;
+      if (prev?.start !== nextPreview?.start || prev?.end !== nextPreview?.end) {
+        drag.preview = nextPreview;
+        setPreviewRange(nextPreview);
+      }
+    },
+    [enabled, text],
+  );
+
+  const finishPointerInteraction = useCallback(
+    (ev: React.PointerEvent<HTMLParagraphElement>, isCancel: boolean) => {
+      const drag = dragRef.current;
+      if (!drag || drag.pointerId !== ev.pointerId) return;
+      dragRef.current = null;
+      setPreviewRange(null);
+
+      const container = containerRef.current;
+      if (container) {
+        try {
+          if (container.hasPointerCapture(ev.pointerId)) {
+            container.releasePointerCapture(ev.pointerId);
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      if (!enabled) return;
+
+      if (drag.moved && drag.preview && drag.preview.end > drag.preview.start) {
+        commitRange(drag.preview);
+        return;
+      }
+
+      if (isCancel) return;
+
+      // Single tap / click: toggle clicked existing mark or highlight tapped word
+      if (drag.anchorDistancePx > 16) return;
+
+      const hitEl = document.elementFromPoint(ev.clientX, ev.clientY) as HTMLElement | null;
+      const markEl = hitEl?.closest('mark[data-seg-start]') as HTMLElement | null;
+      if (markEl && container?.contains(markEl)) {
         const segStart = Number(markEl.dataset.segStart);
         const hit = normalized.find((r) => r.start === segStart);
         if (hit) {
@@ -427,56 +589,33 @@ export const HighlightableStem: React.FC<HighlightableStemProps> = ({
         }
       }
 
-      // 2. Otherwise determine exact clicked character offset and highlight that word
-      const doc = document as unknown as CaretLookupDoc;
-      let caretNode: Node | null = null;
-      let caretOffset = 0;
-
-      if (typeof doc.caretPositionFromPoint === 'function') {
-        const pos = doc.caretPositionFromPoint(ev.clientX, ev.clientY);
-        if (pos) {
-          caretNode = pos.offsetNode;
-          caretOffset = pos.offset;
-        }
-      } else if (typeof doc.caretRangeFromPoint === 'function') {
-        const rng = doc.caretRangeFromPoint(ev.clientX, ev.clientY);
-        if (rng) {
-          caretNode = rng.startContainer;
-          caretOffset = rng.startOffset;
-        }
-      }
-
-      if (!caretNode || !container.contains(caretNode)) return;
-      const charIdx = getGlobalOffset(container, caretNode, caretOffset, text.length);
-      if (charIdx === null) return;
-
-      const existing = normalized.find((r) => r.start <= charIdx && charIdx < r.end);
+      const existing = normalized.find(
+        (r) => r.start <= drag.anchorOffset && drag.anchorOffset < r.end,
+      );
       if (existing) {
         onChange(removeHighlightRange(normalized, existing));
         return;
       }
 
-      const wordRange = findWordBoundsAt(text, charIdx);
-      if (!wordRange) return;
-
-      if (isRangeFullyHighlighted(normalized, wordRange)) {
-        onChange(removeHighlightRange(normalized, wordRange));
-      } else {
-        onChange(addHighlightRange(normalized, wordRange, text.length));
+      const wordRange = findWordBoundsAt(text, drag.anchorOffset);
+      if (wordRange) {
+        commitRange(wordRange);
       }
     },
-    [enabled, normalized, onChange, text],
+    [commitRange, enabled, normalized, onChange, text],
   );
 
   return (
     <p
       ref={containerRef}
-      onMouseUp={handleMouseUp}
-      onTouchEnd={handleTouchEnd}
-      onClick={handleClick}
+      onPointerDown={handlePointerDown}
+      onPointerMove={handlePointerMove}
+      onPointerUp={(ev) => finishPointerInteraction(ev, false)}
+      onPointerCancel={(ev) => finishPointerInteraction(ev, true)}
+      onContextMenu={enabled ? (ev) => ev.preventDefault() : undefined}
       className={`${className} ${
         enabled
-          ? 'cursor-text selection:bg-[#FFE838] selection:text-[#141A22] dark:selection:bg-[#FDE047] dark:selection:text-[#111827]'
+          ? 'cursor-text touch-none select-none [-webkit-tap-highlight-color:transparent] [-webkit-touch-callout:none] [-webkit-user-select:none]'
           : ''
       }`}
     >
@@ -485,7 +624,7 @@ export const HighlightableStem: React.FC<HighlightableStemProps> = ({
           <mark
             key={seg.start}
             data-seg-start={seg.start}
-            title={enabled ? 'Clic para quitar resaltado' : undefined}
+            title={enabled ? 'Toca o haz clic para quitar resaltado' : undefined}
             className={`box-decoration-clone rounded-[3px] bg-[#FFE838] px-[1px] text-[#141A22] dark:bg-[#FDE047] dark:text-[#111827] ${
               enabled ? 'cursor-pointer transition-colors hover:bg-[#FFD000] dark:hover:bg-[#FACC15]' : ''
             }`}
