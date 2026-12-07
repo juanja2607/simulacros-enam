@@ -1,0 +1,6 @@
+{
+  "name": "Simulacros ENAM — Plataforma de Preparación",
+  "description": "Plataforma interactiva para simulacros completos ENAM 2020–2026 en modo 1×1 y repaso temático por especialidades ASPEFAM.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

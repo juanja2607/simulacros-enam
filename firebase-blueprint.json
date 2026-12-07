@@ -1,0 +1,341 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Perfil privado de estudiante ENAM autenticado para sincronización multidispositivo.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "ID único de Firebase Auth del propietario.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Nombre visible del perfil.",
+          "maxLength": 100
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Correo electrónico del usuario (PII aislada solo al propietario).",
+          "maxLength": 254
+        },
+        "photoURL": {
+          "type": "string",
+          "description": "URL de avatar del usuario.",
+          "maxLength": 500
+        },
+        "targetExam": {
+          "type": "string",
+          "description": "Convocatoria ENAM objetivo del estudiante.",
+          "maxLength": 100
+        },
+        "preferredStudyMode": {
+          "type": "string",
+          "description": "Preferencia de estudio habitual del usuario.",
+          "enum": ["simulacro", "tematico", "mixto"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Marca temporal de creación asignada por servidor."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Marca temporal de última actualización asignada por servidor."
+        }
+      },
+      "required": [
+        "uid",
+        "displayName",
+        "email",
+        "photoURL",
+        "targetExam",
+        "preferredStudyMode",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ExamProgress": {
+      "title": "ExamProgress",
+      "description": "Progreso sincronizado por lotes de un simulacro ENAM específico (excluye anotaciones PDF locales).",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "UID del propietario del progreso.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "examId": {
+          "type": "string",
+          "description": "Identificador del examen ENAM.",
+          "maxLength": 40,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "a": {
+          "type": "string",
+          "description": "Cadena de 180 respuestas marcadas (A, B, C, D o -).",
+          "minLength": 180,
+          "maxLength": 180,
+          "pattern": "^[ABCD-]{180}$"
+        },
+        "f": {
+          "type": "string",
+          "description": "Cadena de 180 banderas de preguntas dudosas (0 o 1).",
+          "minLength": 180,
+          "maxLength": 180,
+          "pattern": "^[01]{180}$"
+        },
+        "cur": {
+          "type": "integer",
+          "description": "Índice de la pregunta actual (0 a 179)."
+        },
+        "used": {
+          "type": "integer",
+          "description": "Milisegundos transcurridos acumulados."
+        },
+        "since": {
+          "type": "integer",
+          "description": "Marca temporal de inicio del cronómetro activo o 0."
+        },
+        "done": {
+          "type": "integer",
+          "description": "Marca temporal de finalización del examen o 0."
+        },
+        "key": {
+          "type": "string",
+          "description": "Clave manual opcional de 180 caracteres o vacío.",
+          "maxLength": 180,
+          "pattern": "^[ABCDX]*$"
+        },
+        "str": {
+          "type": "object",
+          "description": "Mapa de alternativas tachadas por índice de pregunta."
+        },
+        "exp": {
+          "type": "object",
+          "description": "Mapa de notas personales por índice de pregunta."
+        },
+        "chg": {
+          "type": "array",
+          "description": "Historial acotado de cambios de respuesta."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Marca temporal de creación asignada por servidor."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Marca temporal de última sincronización asignada por servidor."
+        }
+      },
+      "required": [
+        "userId",
+        "examId",
+        "a",
+        "f",
+        "cur",
+        "used",
+        "since",
+        "done",
+        "key",
+        "str",
+        "exp",
+        "chg",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ThematicState": {
+      "title": "ThematicState",
+      "description": "Estado compacto de sesión temática activa (por IDs de pregunta) y resultados acumulados por pregunta.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "UID del propietario.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "stateId": {
+          "type": "string",
+          "description": "Identificador fijo del documento de estado temático.",
+          "maxLength": 32,
+          "pattern": "^current$"
+        },
+        "hasActiveSession": {
+          "type": "boolean",
+          "description": "Indica si existe una sesión temática en curso."
+        },
+        "activeSession": {
+          "type": "object",
+          "description": "Sesión temática compacta con itemUids, respuestas, dudosas, tachadas, notas y reloj."
+        },
+        "questionOutcomes": {
+          "type": "object",
+          "description": "Último resultado acumulado por uid de pregunta en repasos temáticos."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Marca temporal de creación asignada por servidor."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Marca temporal de última sincronización asignada por servidor."
+        }
+      },
+      "required": [
+        "userId",
+        "stateId",
+        "hasActiveSession",
+        "activeSession",
+        "questionOutcomes",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ThematicHistoryEntry": {
+      "title": "ThematicHistoryEntry",
+      "description": "Registro inmutable de una sesión de repaso temático finalizada.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "UID del propietario.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sessionId": {
+          "type": "string",
+          "description": "Identificador único de la sesión temática.",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "finishedAt": {
+          "type": "integer",
+          "description": "Marca temporal en ms de finalización."
+        },
+        "areas": {
+          "type": "array",
+          "description": "Especialidades evaluadas en la sesión (1 a 10)."
+        },
+        "total": {
+          "type": "integer",
+          "description": "Total de preguntas de la sesión."
+        },
+        "correct": {
+          "type": "integer",
+          "description": "Total de aciertos en la sesión."
+        },
+        "usedMs": {
+          "type": "integer",
+          "description": "Duración total en milisegundos."
+        },
+        "feedbackMode": {
+          "type": "string",
+          "description": "Modalidad de corrección de la sesión.",
+          "enum": ["instant", "exam"]
+        },
+        "byArea": {
+          "type": "object",
+          "description": "Desglose de aciertos y totales por especialidad."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Marca temporal de creación asignada por servidor."
+        }
+      },
+      "required": [
+        "userId",
+        "sessionId",
+        "finishedAt",
+        "areas",
+        "total",
+        "correct",
+        "usedMs",
+        "feedbackMode",
+        "byArea",
+        "createdAt"
+      ]
+    },
+    "AllowedUser": {
+      "title": "AllowedUser",
+      "description": "Correo electrónico de Google autorizado para acceder a la plataforma Simulacros ENAM.",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Correo electrónico normalizado en minúsculas (coincide con el ID del documento).",
+          "minLength": 3,
+          "maxLength": 254,
+          "pattern": "^[a-z0-9._%+\\-]+@[a-z0-9.\\-]+\\.[a-z]{2,}$"
+        },
+        "active": {
+          "type": "boolean",
+          "description": "Indica si el acceso del correo está activo."
+        },
+        "note": {
+          "type": "string",
+          "description": "Etiqueta opcional del administrador para identificar al estudiante.",
+          "maxLength": 120
+        },
+        "addedBy": {
+          "type": "string",
+          "description": "UID del administrador que autorizó el correo.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Marca temporal de creación asignada por servidor."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Marca temporal de última actualización asignada por servidor."
+        }
+      },
+      "required": [
+        "email",
+        "active",
+        "note",
+        "addedBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/allowedUsers/{emailId}": {
+      "schema": { "$ref": "#/entities/AllowedUser" },
+      "description": "Lista blanca de correos de Google autorizados a ingresar y usar la base de datos."
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Documento privado del perfil de usuario (PII restringida únicamente al propietario autorizado)."
+    },
+    "/users/{userId}/exams/{examId}": {
+      "schema": { "$ref": "#/entities/ExamProgress" },
+      "description": "Progreso por simulacro ENAM sincronizado cada 2 preguntas avanzadas."
+    },
+    "/users/{userId}/thematicState/{stateId}": {
+      "schema": { "$ref": "#/entities/ThematicState" },
+      "description": "Estado compacto de la sesión de repaso temático en curso y resultados acumulados."
+    },
+    "/users/{userId}/thematicHistory/{sessionId}": {
+      "schema": { "$ref": "#/entities/ThematicHistoryEntry" },
+      "description": "Historial inmutable de sesiones temáticas concluidas."
+    }
+  }
+}

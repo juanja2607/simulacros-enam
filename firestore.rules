@@ -1,0 +1,400 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net: Default-deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // Global Hardened Primitives
+    // =========================================================================
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() &&
+        request.auth.token.email_verified == true &&
+        request.auth.token.email is string &&
+        request.auth.token.email.size() >= 3 &&
+        request.auth.token.email.size() <= 254;
+    }
+
+    function callerEmail() {
+      return request.auth.token.email.lower();
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && callerEmail() == 'juan.quintanilla@upch.pe';
+    }
+
+    function isAllowedUser() {
+      return isVerifiedUser() && (
+        isAdmin() ||
+        (
+          exists(/databases/$(database)/documents/allowedUsers/$(callerEmail())) &&
+          (
+            !('active' in get(/databases/$(database)/documents/allowedUsers/$(callerEmail())).data) ||
+            get(/databases/$(database)/documents/allowedUsers/$(callerEmail())).data.active == true
+          )
+        )
+      );
+    }
+
+    function isVerifiedOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidEmailId(emailId) {
+      return emailId is string &&
+        emailId.size() >= 3 &&
+        emailId.size() <= 254 &&
+        emailId.matches('^[a-z0-9._%+\\-]+@[a-z0-9.\\-]+\\.[a-z]{2,}$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function parentUserExists(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId));
+    }
+
+    // =========================================================================
+    // Validation Blueprints (Synchronicity with firebase-blueprint.json)
+    // =========================================================================
+    function isValidAllowedUser(data, emailId) {
+      return data.keys().hasAll([
+          'email',
+          'active',
+          'note',
+          'addedBy',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'email',
+          'active',
+          'note',
+          'addedBy',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidEmailId(data.email) && data.email == emailId &&
+        data.active is bool &&
+        data.note is string && data.note.size() <= 120 &&
+        data.addedBy is string && data.addedBy == request.auth.uid && isValidId(data.addedBy) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+          'uid',
+          'displayName',
+          'email',
+          'photoURL',
+          'targetExam',
+          'preferredStudyMode',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid',
+          'displayName',
+          'email',
+          'photoURL',
+          'targetExam',
+          'preferredStudyMode',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.uid is string && data.uid == userId && data.uid == request.auth.uid && isValidId(data.uid) &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100 &&
+        data.email is string && data.email.size() <= 254 &&
+        data.photoURL is string && data.photoURL.size() <= 500 &&
+        data.targetExam is string && data.targetExam.size() <= 100 &&
+        data.preferredStudyMode is string && data.preferredStudyMode in ['simulacro', 'tematico', 'mixto'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidExamProgress(data, userId, examId) {
+      return data.keys().hasAll([
+          'userId',
+          'examId',
+          'a',
+          'f',
+          'cur',
+          'used',
+          'since',
+          'done',
+          'key',
+          'str',
+          'exp',
+          'chg',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'userId',
+          'examId',
+          'a',
+          'f',
+          'cur',
+          'used',
+          'since',
+          'done',
+          'key',
+          'str',
+          'exp',
+          'chg',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.userId is string && data.userId == userId && data.userId == request.auth.uid && isValidId(data.userId) &&
+        data.examId is string && data.examId == examId && data.examId.size() <= 40 && data.examId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.a is string && data.a.size() == 180 && data.a.matches('^[ABCD-]{180}$') &&
+        data.f is string && data.f.size() == 180 && data.f.matches('^[01]{180}$') &&
+        data.cur is int && data.cur >= 0 && data.cur < 180 &&
+        data.used is int && data.used >= 0 && data.used <= 864000000 &&
+        data.since is int && data.since >= 0 &&
+        data.done is int && data.done >= 0 &&
+        data.key is string && data.key.size() <= 180 && data.key.matches('^[ABCDX]*$') &&
+        data.str is map && data.str.size() <= 180 &&
+        data.exp is map && data.exp.size() <= 180 &&
+        data.chg is list && data.chg.size() <= 300 && (data.chg.size() == 0 || data.chg[0] is map) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidThematicState(data, userId, stateId) {
+      return data.keys().hasAll([
+          'userId',
+          'stateId',
+          'hasActiveSession',
+          'activeSession',
+          'questionOutcomes',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'userId',
+          'stateId',
+          'hasActiveSession',
+          'activeSession',
+          'questionOutcomes',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.userId is string && data.userId == userId && data.userId == request.auth.uid && isValidId(data.userId) &&
+        data.stateId is string && data.stateId == stateId && data.stateId.size() <= 32 && data.stateId.matches('^current$') &&
+        data.hasActiveSession is bool &&
+        data.activeSession is map && data.activeSession.size() <= 20 &&
+        data.questionOutcomes is map && data.questionOutcomes.size() <= 2500 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidThematicHistoryEntry(data, userId, sessionId) {
+      return data.keys().hasAll([
+          'userId',
+          'sessionId',
+          'finishedAt',
+          'areas',
+          'total',
+          'correct',
+          'usedMs',
+          'feedbackMode',
+          'byArea',
+          'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'userId',
+          'sessionId',
+          'finishedAt',
+          'areas',
+          'total',
+          'correct',
+          'usedMs',
+          'feedbackMode',
+          'byArea',
+          'createdAt'
+        ]) &&
+        data.userId is string && data.userId == userId && data.userId == request.auth.uid && isValidId(data.userId) &&
+        data.sessionId is string && data.sessionId == sessionId && data.sessionId.size() <= 64 && data.sessionId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.finishedAt is int && data.finishedAt > 0 &&
+        data.areas is list && data.areas.size() >= 1 && data.areas.size() <= 10 && data.areas[0] is string &&
+        data.total is int && data.total >= 1 && data.total <= 500 &&
+        data.correct is int && data.correct >= 0 && data.correct <= data.total &&
+        data.usedMs is int && data.usedMs >= 0 && data.usedMs <= 864000000 &&
+        data.feedbackMode is string && data.feedbackMode in ['instant', 'exam'] &&
+        data.byArea is map && data.byArea.size() <= 10 &&
+        data.createdAt is timestamp;
+    }
+
+    // =========================================================================
+    // Collection 0: /allowedUsers/{emailId} (Email Access Control Allowlist)
+    // =========================================================================
+    match /allowedUsers/{emailId} {
+      // Users may only check their own email entry; admin can inspect any entry
+      allow get: if isValidEmailId(emailId) && (
+        isAdmin() ||
+        (isVerifiedUser() && callerEmail() == emailId)
+      );
+      allow list: if isAdmin() && existing().size() >= 0;
+
+      allow create: if isAdmin() &&
+        isValidEmailId(emailId) &&
+        isValidAllowedUser(incoming(), emailId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isAdmin() &&
+        isValidEmailId(emailId) &&
+        isValidAllowedUser(incoming(), emailId) &&
+        incoming().email == existing().email &&
+        incoming().addedBy == existing().addedBy &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['active', 'note', 'updatedAt']);
+
+      allow delete: if isAdmin() && isValidEmailId(emailId);
+    }
+
+    // =========================================================================
+    // Collection 1: /users/{userId} (Private Profile & PII Isolated)
+    // =========================================================================
+    match /users/{userId} {
+      allow get: if isVerifiedOwner(userId) && isValidId(userId) && isAllowedUser();
+      allow list: if false;
+
+      allow create: if isVerifiedOwner(userId) &&
+        isValidId(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        isAllowedUser();
+
+      allow update: if isVerifiedOwner(userId) &&
+        isValidId(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        isAllowedUser() &&
+        (
+          // Action: Update editable profile preferences
+          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'targetExam', 'preferredStudyMode', 'updatedAt']) ||
+          // Action: Sync Google email metadata on sign-in
+          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'photoURL', 'updatedAt'])
+        );
+
+      allow delete: if false;
+
+      // =======================================================================
+      // Collection 2: /users/{userId}/exams/{examId} (Batched Simulacro Sync)
+      // =======================================================================
+      match /exams/{examId} {
+        allow get: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(examId) && isAllowedUser();
+        allow list: if isVerifiedOwner(userId) && existing().userId == request.auth.uid && isAllowedUser();
+
+        allow create: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(examId) &&
+          isValidExamProgress(incoming(), userId, examId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          isAllowedUser() &&
+          parentUserExists(userId);
+
+        allow update: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(examId) &&
+          isValidExamProgress(incoming(), userId, examId) &&
+          incoming().userId == existing().userId &&
+          incoming().examId == existing().examId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          isAllowedUser() &&
+          parentUserExists(userId) &&
+          (
+            // Action: Batched 2-question progress sync, grading, or reset
+            incoming().diff(existing()).affectedKeys().hasOnly(['a', 'f', 'cur', 'used', 'since', 'done', 'key', 'str', 'exp', 'chg', 'updatedAt']) ||
+            // Action: Review notes & cursor update
+            incoming().diff(existing()).affectedKeys().hasOnly(['exp', 'cur', 'updatedAt'])
+          );
+
+        allow delete: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(examId) && isAllowedUser();
+      }
+
+      // =======================================================================
+      // Collection 3: /users/{userId}/thematicState/{stateId} (Active + Mastery)
+      // =======================================================================
+      match /thematicState/{stateId} {
+        allow get: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(stateId) && isAllowedUser();
+        allow list: if false;
+
+        allow create: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(stateId) &&
+          isValidThematicState(incoming(), userId, stateId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          isAllowedUser() &&
+          parentUserExists(userId);
+
+        allow update: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(stateId) &&
+          isValidThematicState(incoming(), userId, stateId) &&
+          incoming().userId == existing().userId &&
+          incoming().stateId == existing().stateId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          isAllowedUser() &&
+          parentUserExists(userId) &&
+          (
+            // Action: Batched 2-question thematic session sync or session completion
+            incoming().diff(existing()).affectedKeys().hasOnly(['hasActiveSession', 'activeSession', 'questionOutcomes', 'updatedAt']) ||
+            // Action: Active session progress only
+            incoming().diff(existing()).affectedKeys().hasOnly(['hasActiveSession', 'activeSession', 'updatedAt'])
+          );
+
+        allow delete: if false;
+      }
+
+      // =======================================================================
+      // Collection 4: /users/{userId}/thematicHistory/{sessionId} (Immutable)
+      // =======================================================================
+      match /thematicHistory/{sessionId} {
+        allow get: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(sessionId) && isAllowedUser();
+        allow list: if isVerifiedOwner(userId) && existing().userId == request.auth.uid && isAllowedUser();
+
+        allow create: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(sessionId) &&
+          isValidThematicHistoryEntry(incoming(), userId, sessionId) &&
+          incoming().createdAt == request.time &&
+          isAllowedUser() &&
+          parentUserExists(userId);
+
+        // Terminal historical record: immutable once finished
+        allow update: if false;
+
+        allow delete: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(sessionId) && isAllowedUser();
+      }
+    }
+  }
+}

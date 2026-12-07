@@ -1,0 +1,242 @@
+import { EXAMS, N } from '../data/exams';
+import {
+  AreaCode,
+  ExamStore,
+  MasteryLevel,
+  QuestionMasteryRecord,
+  ThematicStatsStore,
+} from '../types';
+import { gradeExam } from './grading';
+import { LoadedBanksMap } from './storage';
+
+/**
+ * Required consecutive correct answers on distinct calendar days to consolidate
+ * a question that was previously missed.
+ */
+export const REQUIRED_RECOVERY_STREAK = 2;
+
+export function localDayKey(ts: number): string {
+  const d = new Date(ts || Date.now());
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+export interface NormalizedMastery {
+  area: AreaCode;
+  correct: boolean;
+  ts: number;
+  firstCorrect: boolean;
+  attempts: number;
+  misses: number;
+  hadError: boolean;
+  streak: number;
+  lastCorrectDay: string;
+  level: MasteryLevel;
+  score: number; // 0 = error, 0.5 = reinforcing, 1 = mastered
+}
+
+export function normalizeMastery(rec: QuestionMasteryRecord): NormalizedMastery {
+  const correct = !!rec.correct;
+  const ts = Number(rec.ts) || 0;
+  const firstCorrect = typeof rec.firstCorrect === 'boolean' ? rec.firstCorrect : correct;
+  const hadError = typeof rec.hadError === 'boolean' ? rec.hadError : !correct || !firstCorrect;
+  const attempts =
+    typeof rec.attempts === 'number' && rec.attempts >= 1 ? Math.round(rec.attempts) : 1;
+  const misses =
+    typeof rec.misses === 'number' && rec.misses >= 0 ? Math.round(rec.misses) : hadError ? 1 : 0;
+  const streak =
+    typeof rec.streak === 'number' && rec.streak >= 0
+      ? Math.round(rec.streak)
+      : correct
+        ? hadError
+          ? 1
+          : 1
+        : 0;
+  const lastCorrectDay =
+    typeof rec.lastCorrectDay === 'string' && rec.lastCorrectDay
+      ? rec.lastCorrectDay
+      : correct && ts > 0
+        ? localDayKey(ts)
+        : '';
+
+  let level: MasteryLevel;
+  let score: number;
+  if (!correct) {
+    level = 'error';
+    score = 0;
+  } else if (hadError && streak < REQUIRED_RECOVERY_STREAK) {
+    level = 'reinforcing';
+    score = 0.5;
+  } else {
+    level = 'mastered';
+    score = 1;
+  }
+
+  return {
+    area: rec.area,
+    correct,
+    ts,
+    firstCorrect,
+    attempts,
+    misses,
+    hadError,
+    streak,
+    lastCorrectDay,
+    level,
+    score,
+  };
+}
+
+/**
+ * Updates a question's mastery curve record after an evaluated attempt.
+ *
+ * Rules:
+ * - First attempt correct (no prior errors) -> Mastered immediately (100%).
+ * - Any miss (first time or relapse) -> Active Error (0%), hadError = true, streak = 0.
+ * - Correct after an error -> Streak advances ONLY on distinct calendar days:
+ *   - 1st recovery hit -> Reinforcing (50%, streak = 1).
+ *   - Same-day repeat hit -> Keeps streak = 1 (still Reinforcing, avoids short-term inflation).
+ *   - 2nd consecutive hit on a different calendar day -> Mastered (100%, streak = 2).
+ */
+export function recordQuestionAttempt(
+  prev: QuestionMasteryRecord | undefined,
+  area: AreaCode,
+  isCorrect: boolean,
+  ts: number = Date.now(),
+): QuestionMasteryRecord {
+  const day = localDayKey(ts);
+
+  if (!prev) {
+    return {
+      area,
+      correct: isCorrect,
+      ts,
+      firstCorrect: isCorrect,
+      attempts: 1,
+      misses: isCorrect ? 0 : 1,
+      hadError: !isCorrect,
+      streak: isCorrect ? 1 : 0,
+      lastCorrectDay: isCorrect ? day : '',
+    };
+  }
+
+  const base = normalizeMastery(prev);
+
+  if (!isCorrect) {
+    return {
+      area,
+      correct: false,
+      ts,
+      firstCorrect: base.firstCorrect,
+      attempts: base.attempts + 1,
+      misses: base.misses + 1,
+      hadError: true,
+      streak: 0,
+      lastCorrectDay: '',
+    };
+  }
+
+  // Correct attempt
+  let nextStreak = base.streak;
+  let nextLastDay = base.lastCorrectDay;
+
+  if (!base.hadError) {
+    nextStreak = Math.max(1, base.streak);
+    nextLastDay = day;
+  } else if (base.streak === 0) {
+    // First recovery hit after an error
+    nextStreak = 1;
+    nextLastDay = day;
+  } else if (day !== base.lastCorrectDay) {
+    // Subsequent hit on a DIFFERENT calendar day -> advances mastery curve
+    nextStreak = base.streak + 1;
+    nextLastDay = day;
+  }
+  // If base.hadError && base.streak >= 1 && day === base.lastCorrectDay:
+  // same-day repetition does NOT advance streak past 1 (requires a different day).
+
+  return {
+    area,
+    correct: true,
+    ts,
+    firstCorrect: base.firstCorrect,
+    attempts: base.attempts + 1,
+    misses: base.misses,
+    hadError: base.hadError,
+    streak: nextStreak,
+    lastCorrectDay: nextLastDay,
+  };
+}
+
+/**
+ * Builds the unified mastery map across both thematicStore.questionOutcomes
+ * and any previously finished Simulacros that predate mastery tracking.
+ */
+export function buildUnifiedMasteryMap(
+  examStore: ExamStore,
+  thematicStore: ThematicStatsStore,
+  banks: LoadedBanksMap,
+): Map<string, NormalizedMastery> {
+  const map = new Map<string, NormalizedMastery>();
+
+  // 1. Seed from persistent mastery records
+  for (const [uid, rec] of Object.entries(thematicStore.questionOutcomes || {})) {
+    if (!rec || !rec.area) continue;
+    map.set(uid, normalizeMastery(rec));
+  }
+
+  // 2. Backfill from finished simulacros for any question not yet recorded in questionOutcomes
+  for (const e of EXAMS) {
+    const r = examStore.ex[e.id];
+    if (!r || !r.done) continue;
+    const g = gradeExam(r, e.id);
+    const bank = banks[e.id];
+    if (!g || !bank) continue;
+
+    for (let i = 0; i < N; i++) {
+      if (g.key[i] === 'X') continue;
+      const ans = r.a[i];
+      if (ans === '-') continue;
+      const qData = bank[String(i + 1)];
+      if (!qData) continue;
+
+      const uid = `${e.id}:${i + 1}`;
+      if (map.has(uid)) continue;
+
+      const isCorrect = ans === g.key[i];
+      const rec = recordQuestionAttempt(undefined, qData.a, isCorrect, r.done);
+      map.set(uid, normalizeMastery(rec));
+    }
+  }
+
+  return map;
+}
+
+/**
+ * Merges two questionOutcomes maps (e.g., local cache + cloud) preferring
+ * the entry with more attempts or more recent timestamp.
+ */
+export function mergeQuestionOutcomes(
+  localMap: Record<string, QuestionMasteryRecord>,
+  cloudMap: Record<string, QuestionMasteryRecord>,
+): Record<string, QuestionMasteryRecord> {
+  const merged: Record<string, QuestionMasteryRecord> = { ...localMap };
+  for (const [uid, cloudRec] of Object.entries(cloudMap)) {
+    const localRec = merged[uid];
+    if (!localRec) {
+      merged[uid] = cloudRec;
+      continue;
+    }
+    const localNorm = normalizeMastery(localRec);
+    const cloudNorm = normalizeMastery(cloudRec);
+    if (
+      cloudNorm.ts > localNorm.ts ||
+      (cloudNorm.ts === localNorm.ts && cloudNorm.attempts >= localNorm.attempts)
+    ) {
+      merged[uid] = cloudRec;
+    }
+  }
+  return merged;
+}
