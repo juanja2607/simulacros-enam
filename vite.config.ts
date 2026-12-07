@@ -14,6 +14,7 @@ export default defineConfig(({mode}) => {
     '';
 
   return {
+    base: './',
     define: {
       'import.meta.env.VITE_FIREBASE_API_KEY': JSON.stringify(firebaseApiKey),
     },

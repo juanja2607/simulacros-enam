@@ -14,6 +14,12 @@ export const QuestionImage: React.FC<QuestionImageProps> = ({
 }) => {
   const [zoomed, setZoomed] = useState(false);
 
+  const resolvedSrc = (() => {
+    if (!src.startsWith('/') || src.startsWith('//')) return src;
+    const base = import.meta.env.BASE_URL || './';
+    return `${base.endsWith('/') ? base : `${base}/`}${src.replace(/^\/+/, '')}`;
+  })();
+
   useEffect(() => {
     if (!zoomed) return;
     const onKey = (ev: KeyboardEvent) => {
@@ -36,7 +42,7 @@ export const QuestionImage: React.FC<QuestionImageProps> = ({
           className="group relative inline-block max-w-full cursor-zoom-in overflow-hidden rounded-lg border border-slate-200 bg-white p-2 text-left transition-colors hover:border-[#1B3B5F] dark:border-slate-700 dark:hover:border-[#8AB4E8]"
         >
           <img
-            src={src}
+            src={resolvedSrc}
             alt={alt}
             loading="lazy"
             className="max-h-72 w-auto max-w-full rounded object-contain"
@@ -69,7 +75,7 @@ export const QuestionImage: React.FC<QuestionImageProps> = ({
               <X className="h-4 w-4" />
             </button>
             <img
-              src={src}
+              src={resolvedSrc}
               alt={alt}
               className="max-h-[85vh] w-auto max-w-full rounded object-contain"
             />

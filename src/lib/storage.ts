@@ -301,9 +301,11 @@ export async function loadAllBanks(): Promise<{
   // (or matching `banco/${e.id}.json` if user added new ones later!)
   await Promise.all(
     EXAMS.map(async (e) => {
-      const path = e.bank || `banco/${e.id}.json`;
+      const path = (e.bank || `banco/${e.id}.json`).replace(/^\/+/, '');
+      const base = import.meta.env.BASE_URL || './';
+      const url = `${base.endsWith('/') ? base : `${base}/`}${encodeURI(path)}`;
       try {
-        const resp = await fetch(`/${encodeURI(path)}`, {
+        const resp = await fetch(url, {
           cache: 'no-store',
           headers: { Accept: 'application/json' },
         });
