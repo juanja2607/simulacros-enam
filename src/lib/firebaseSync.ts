@@ -600,30 +600,15 @@ export async function fetchUserCloudData(uid: string): Promise<HydratedCloudData
   };
 }
 
-export function hasCloudExamHl(uid: string, examId: string): boolean {
-  return knownExamHasHl.has(`${uid}:${examId}`);
-}
-
 /**
- * Merges cloud exams with local per-user exams (preserving device-local PDF page links `pg`,
- * and preserving un-synced local highlights if the cloud document predates `hl`).
+ * Merges cloud exams with local per-user exams (preserving device-local PDF page links `pg`).
  */
-export function mergeExamStores(
-  localStore: ExamStore,
-  cloudExams: Record<string, ExamRecord>,
-  uid?: string,
-): ExamStore {
+export function mergeExamStores(localStore: ExamStore, cloudExams: Record<string, ExamRecord>): ExamStore {
   const merged: Record<string, ExamRecord> = { ...localStore.ex };
   for (const [id, cloudRec] of Object.entries(cloudExams)) {
     const localRec = merged[id];
-    const cloudTracksHl = uid ? knownExamHasHl.has(`${uid}:${id}`) : Object.keys(cloudRec.hl || {}).length > 0;
-    const preservedHl =
-      !cloudTracksHl && localRec?.hl && Object.keys(localRec.hl).length > 0
-        ? localRec.hl
-        : cloudRec.hl || {};
     merged[id] = {
       ...cloudRec,
-      hl: preservedHl,
       // Keep device-local PDF page mappings intact
       pg: localRec?.pg || {},
     };

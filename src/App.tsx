@@ -7,7 +7,6 @@ import {
   compactThematicSession,
   ensureUserProfile,
   fetchUserCloudData,
-  hasCloudExamHl,
   mergeExamStores,
   rehydrateThematicSession,
   saveThematicHistoryToCloud,
@@ -37,7 +36,6 @@ import {
   CompactThematicSession,
   ExamRecord,
   ExamStore,
-  HighlightRange,
   StudyModePreference,
   ThematicConfig,
   ThematicHistoryEntry,
@@ -49,11 +47,6 @@ import {
 } from './types';
 import { AuthGate } from './components/AuthGate';
 import { ExamWorkspace } from './components/ExamWorkspace';
-import {
-  clearSessionHighlights,
-  loadSessionHighlights,
-  normalizeRanges,
-} from './components/HighlightableStem';
 import { HomeHub } from './components/HomeHub';
 import { ProfileModal } from './components/ProfileModal';
 import { SimulacrosList } from './components/SimulacrosList';
@@ -268,7 +261,7 @@ export default function App() {
         setProfile(userProfile);
 
         // 3. Merge cloud data with local per-profile cache (or adopt legacy local progress on brand-new cloud profile)
-        let mergedExams = mergeExamStores(localExams, cloud.exams, user.uid);
+        let mergedExams = mergeExamStores(localExams, cloud.exams);
         if (!cloud.hasCloudData && Object.keys(mergedExams.ex).length === 0) {
           const legacyExams = await loadExamStore();
           if (Object.keys(legacyExams.ex).length > 0) {
@@ -279,73 +272,9 @@ export default function App() {
             }
           }
         }
-
-        // 3b. Rescue any legacy sessionStorage highlights still present in this browser tab
-        const examsToSyncHl = new Set<string>();
-        const nextExMap = { ...mergedExams.ex };
-        for (const examId of Object.keys(EXAMS_BY_ID)) {
-          const sessionHl = loadSessionHighlights(`enam_hl_ex_${examId}`);
-          const sessionKeys = Object.keys(sessionHl);
-          if (sessionKeys.length > 0) {
-            const baseRec = nextExMap[examId] || blankRec();
-            const mergedHl: Record<string, HighlightRange[]> = { ...(baseRec.hl || {}) };
-            let addedAny = false;
-            for (const rawKey of sessionKeys) {
-              const qIdx = Number(rawKey);
-              if (!Number.isInteger(qIdx) || qIdx < 0 || qIdx >= N) continue;
-              const rawRanges = sessionHl[rawKey];
-              if (!Array.isArray(rawRanges)) continue;
-              const combined = normalizeRanges([...(mergedHl[String(qIdx)] || []), ...rawRanges]);
-              if (combined.length > 0) {
-                mergedHl[String(qIdx)] = combined;
-                addedAny = true;
-              }
-            }
-            if (addedAny) {
-              nextExMap[examId] = { ...baseRec, hl: mergedHl };
-              examsToSyncHl.add(examId);
-            }
-            clearSessionHighlights(`enam_hl_ex_${examId}`);
-          } else {
-            const existingRec = nextExMap[examId];
-            if (
-              existingRec?.hl &&
-              Object.keys(existingRec.hl).length > 0 &&
-              !hasCloudExamHl(user.uid, examId)
-            ) {
-              examsToSyncHl.add(examId);
-            }
-          }
-        }
-        if (examsToSyncHl.size > 0) {
-          mergedExams = { ...mergedExams, ts: Date.now(), ex: nextExMap };
-        }
-
         examStoreRef.current = mergedExams;
         setExamStore(mergedExams);
         saveExamStore(mergedExams, user.uid);
-
-        for (const examId of examsToSyncHl) {
-          const recToSync = mergedExams.ex[examId];
-          if (!recToSync) continue;
-          if (!examBatchRef.current[examId]) {
-            examBatchRef.current[examId] = { dirty: false, passedTransitions: 0 };
-          }
-          examBatchRef.current[examId].dirty = true;
-          void syncExamToCloud(user.uid, examId, recToSync)
-            .then(() => {
-              if (examBatchRef.current[examId]) {
-                examBatchRef.current[examId].dirty = false;
-                examBatchRef.current[examId].passedTransitions = 0;
-              }
-            })
-            .catch((err) => {
-              if (examBatchRef.current[examId]) {
-                examBatchRef.current[examId].dirty = true;
-              }
-              reportSyncError(err);
-            });
-        }
 
         // Merge thematic history & outcomes + rehydrate active cloud session if available
         const localById = new Map<string, ThematicHistoryEntry>();
