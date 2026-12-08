@@ -19,6 +19,7 @@ import {
   CompactThematicSession,
   ExamRecord,
   ExamStore,
+  HighlightRange,
   OptionLetter,
   QuestionMasteryRecord,
   StudyModePreference,
@@ -65,6 +66,7 @@ export function isAdminEmail(email?: string | null): boolean {
 
 // Tracks which cloud documents already exist so updates preserve immutable createdAt
 const knownExamDocs = new Set<string>(); // `${uid}:${examId}`
+const knownExamHasHl = new Set<string>(); // `${uid}:${examId}`
 const knownThematicStateDocs = new Set<string>(); // `${uid}`
 
 function clampStr(val: unknown, max: number): string {
@@ -109,6 +111,38 @@ function sanitizeNotesMap(raw: Record<number, string> | Record<string, string> |
   return out;
 }
 
+function sanitizeHighlightsMap(raw: Record<string, HighlightRange[]> | undefined): Record<string, HighlightRange[]> {
+  const out: Record<string, HighlightRange[]> = {};
+  if (!raw || typeof raw !== 'object') return out;
+  let count = 0;
+  for (const [k, v] of Object.entries(raw)) {
+    if (count >= 180) break;
+    const idx = Number(k);
+    if (!Number.isInteger(idx) || idx < 0 || idx >= N || !Array.isArray(v)) continue;
+    const cleaned = v
+      .filter((r) => r && typeof r === 'object')
+      .map((r) => ({
+        start: toSafeInt(r.start, 0, 10000),
+        end: toSafeInt(r.end, 0, 10000),
+      }))
+      .filter((r) => r.end > r.start)
+      .sort((a, b) => a.start - b.start || a.end - b.end);
+
+    const merged: HighlightRange[] = [];
+    for (const r of cleaned) {
+      const prev = merged[merged.length - 1];
+      if (prev && r.start <= prev.end) prev.end = Math.max(prev.end, r.end);
+      else if (merged.length < 50) merged.push(r);
+    }
+
+    if (merged.length > 0) {
+      out[String(idx)] = merged;
+      count++;
+    }
+  }
+  return out;
+}
+
 function sanitizeExamPayload(uid: string, examId: string, rec: ExamRecord) {
   const fixed = fixRec(rec);
   const chg = (Array.isArray(fixed.chg) ? fixed.chg : []).slice(-300).map((item) => ({
@@ -129,6 +163,7 @@ function sanitizeExamPayload(uid: string, examId: string, rec: ExamRecord) {
     key: fixed.key.slice(0, 180),
     str: sanitizeStruckMap(fixed.str),
     exp: sanitizeNotesMap(fixed.exp),
+    hl: sanitizeHighlightsMap(fixed.hl),
     chg,
   };
 }
@@ -227,6 +262,7 @@ export function rehydrateThematicSession(
 
 export function clearSyncDocCache(): void {
   knownExamDocs.clear();
+  knownExamHasHl.clear();
   knownThematicStateDocs.clear();
 }
 
@@ -501,8 +537,12 @@ export async function fetchUserCloudData(uid: string): Promise<HydratedCloudData
   examsSnap.forEach((docSnap) => {
     const id = docSnap.id;
     if (!EXAMS_BY_ID[id]) return;
-    knownExamDocs.add(`${uid}:${id}`);
+    const cacheKey = `${uid}:${id}`;
+    knownExamDocs.add(cacheKey);
     const d = docSnap.data();
+    if (d.hl && typeof d.hl === 'object') {
+      knownExamHasHl.add(cacheKey);
+    }
     exams[id] = fixRec({
       a: d.a,
       f: d.f,
@@ -513,6 +553,7 @@ export async function fetchUserCloudData(uid: string): Promise<HydratedCloudData
       key: d.key,
       str: d.str,
       exp: d.exp,
+      hl: d.hl,
       chg: d.chg,
       pg: {}, // PDF page mappings stay device-local
     });
@@ -593,32 +634,58 @@ export async function syncExamToCloud(
   const ref = doc(db, 'users', uid, 'exams', examId);
   const cacheKey = `${uid}:${examId}`;
   const payload = sanitizeExamPayload(uid, examId, record || blankRec());
+  const includeHl = Object.keys(payload.hl).length > 0 || knownExamHasHl.has(cacheKey);
 
-  const createDoc = async () => {
-    await setDoc(ref, {
-      ...payload,
+  const buildCreateBody = () => {
+    const body: Record<string, unknown> = {
+      userId: payload.userId,
+      examId: payload.examId,
+      a: payload.a,
+      f: payload.f,
+      cur: payload.cur,
+      used: payload.used,
+      since: payload.since,
+      done: payload.done,
+      key: payload.key,
+      str: payload.str,
+      exp: payload.exp,
+      chg: payload.chg,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
-    });
+    };
+    if (includeHl) body.hl = payload.hl;
+    return body;
+  };
+
+  const buildUpdateBody = () => {
+    const body: Record<string, unknown> = {
+      a: payload.a,
+      f: payload.f,
+      cur: payload.cur,
+      used: payload.used,
+      since: payload.since,
+      done: payload.done,
+      key: payload.key,
+      str: payload.str,
+      exp: payload.exp,
+      chg: payload.chg,
+      updatedAt: serverTimestamp(),
+    };
+    if (includeHl) body.hl = payload.hl;
+    return body;
+  };
+
+  const createDoc = async () => {
+    await setDoc(ref, buildCreateBody());
     knownExamDocs.add(cacheKey);
+    if (includeHl) knownExamHasHl.add(cacheKey);
   };
 
   try {
     if (knownExamDocs.has(cacheKey)) {
       try {
-        await updateDoc(ref, {
-          a: payload.a,
-          f: payload.f,
-          cur: payload.cur,
-          used: payload.used,
-          since: payload.since,
-          done: payload.done,
-          key: payload.key,
-          str: payload.str,
-          exp: payload.exp,
-          chg: payload.chg,
-          updatedAt: serverTimestamp(),
-        });
+        await updateDoc(ref, buildUpdateBody());
+        if (includeHl) knownExamHasHl.add(cacheKey);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         if (msg.includes('No document to update') || msg.includes('not-found')) {
@@ -632,19 +699,13 @@ export async function syncExamToCloud(
       const existingSnap = await getDoc(ref);
       if (existingSnap.exists()) {
         knownExamDocs.add(cacheKey);
-        await updateDoc(ref, {
-          a: payload.a,
-          f: payload.f,
-          cur: payload.cur,
-          used: payload.used,
-          since: payload.since,
-          done: payload.done,
-          key: payload.key,
-          str: payload.str,
-          exp: payload.exp,
-          chg: payload.chg,
-          updatedAt: serverTimestamp(),
-        });
+        const existingData = existingSnap.data();
+        const hadCloudHl = !!(existingData?.hl && typeof existingData.hl === 'object');
+        if (hadCloudHl) knownExamHasHl.add(cacheKey);
+        const updateBody = buildUpdateBody();
+        if (hadCloudHl) updateBody.hl = payload.hl;
+        await updateDoc(ref, updateBody);
+        if (includeHl || hadCloudHl) knownExamHasHl.add(cacheKey);
       } else {
         await createDoc();
       }

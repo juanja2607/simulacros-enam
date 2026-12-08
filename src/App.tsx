@@ -616,6 +616,7 @@ export default function App() {
         updated.f !== current.f ||
         updated.str !== current.str ||
         updated.exp !== current.exp ||
+        updated.hl !== current.hl ||
         updated.key !== current.key ||
         updated.done !== current.done;
 
@@ -956,6 +957,25 @@ export default function App() {
       ...dirtyExamIds.map((id) => flushExamSync(id)),
       flushThematicSync(),
     ]);
+  }, [flushExamSync, flushThematicSync]);
+
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.visibilityState !== 'hidden') return;
+      const uid = uidRef.current;
+      if (!uid) return;
+      const dirtyExamIds = Object.keys(examBatchRef.current).filter(
+        (id) => examBatchRef.current[id]?.dirty,
+      );
+      for (const id of dirtyExamIds) {
+        void flushExamSync(id);
+      }
+      if (thematicBatchRef.current.dirty) {
+        void flushThematicSync();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
   }, [flushExamSync, flushThematicSync]);
 
   const handleSignOut = useCallback(async () => {

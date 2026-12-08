@@ -159,6 +159,7 @@ service cloud.firestore {
           'key',
           'str',
           'exp',
+          'hl',
           'chg',
           'createdAt',
           'updatedAt'
@@ -174,6 +175,7 @@ service cloud.firestore {
         data.key is string && data.key.size() <= 180 && data.key.matches('^[ABCDX]*$') &&
         data.str is map && data.str.size() <= 180 &&
         data.exp is map && data.exp.size() <= 180 &&
+        (!('hl' in data) || (data.hl is map && data.hl.size() <= 180)) &&
         data.chg is list && data.chg.size() <= 300 && (data.chg.size() == 0 || data.chg[0] is map) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -331,9 +333,9 @@ service cloud.firestore {
           parentUserExists(userId) &&
           (
             // Action: Batched 2-question progress sync, grading, or reset
-            incoming().diff(existing()).affectedKeys().hasOnly(['a', 'f', 'cur', 'used', 'since', 'done', 'key', 'str', 'exp', 'chg', 'updatedAt']) ||
-            // Action: Review notes & cursor update
-            incoming().diff(existing()).affectedKeys().hasOnly(['exp', 'cur', 'updatedAt'])
+            incoming().diff(existing()).affectedKeys().hasOnly(['a', 'f', 'cur', 'used', 'since', 'done', 'key', 'str', 'exp', 'hl', 'chg', 'updatedAt']) ||
+            // Action: Review notes, highlights & cursor update
+            incoming().diff(existing()).affectedKeys().hasOnly(['exp', 'hl', 'cur', 'updatedAt'])
           );
 
         allow delete: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(examId) && isAllowedUser();

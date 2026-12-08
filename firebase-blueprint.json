@@ -120,6 +120,10 @@
           "type": "object",
           "description": "Mapa de notas personales por índice de pregunta."
         },
+        "hl": {
+          "type": "object",
+          "description": "Mapa de rangos de texto resaltados en el enunciado por índice de pregunta."
+        },
         "chg": {
           "type": "array",
           "description": "Historial acotado de cambios de respuesta."

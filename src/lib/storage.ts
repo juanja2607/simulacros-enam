@@ -4,6 +4,7 @@ import {
   BankQuestion,
   ExamRecord,
   ExamStore,
+  HighlightRange,
   ThematicStatsStore,
   UiPrefs,
 } from '../types';
@@ -109,7 +110,29 @@ export const blankRec = (): ExamRecord => ({
   chg: [],
   exp: {},
   str: {},
+  hl: {},
 });
+
+function fixHighlightsMap(raw: unknown): Record<string, HighlightRange[]> {
+  const out: Record<string, HighlightRange[]> = {};
+  if (!raw || typeof raw !== 'object') return out;
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    const idx = Number(k);
+    if (!Number.isInteger(idx) || idx < 0 || idx >= N || !Array.isArray(v)) continue;
+    const ranges: HighlightRange[] = [];
+    for (const item of v) {
+      if (!item || typeof item !== 'object') continue;
+      const start = Math.max(0, Math.floor(Number((item as HighlightRange).start)));
+      const end = Math.min(10000, Math.floor(Number((item as HighlightRange).end)));
+      if (Number.isFinite(start) && Number.isFinite(end) && end > start) {
+        ranges.push({ start, end });
+      }
+      if (ranges.length >= 60) break;
+    }
+    if (ranges.length > 0) out[String(idx)] = ranges;
+  }
+  return out;
+}
 
 function okStr(x: unknown, chars: string, len: number): string | null {
   if (typeof x !== 'string' || x.length !== len) return null;
@@ -135,6 +158,7 @@ export function fixRec(r: unknown): ExamRecord {
     chg: Array.isArray(o.chg) ? o.chg.slice(-600) : [],
     exp: o.exp && typeof o.exp === 'object' ? (o.exp as Record<number, string>) : {},
     str: o.str && typeof o.str === 'object' ? (o.str as Record<number, string>) : {},
+    hl: fixHighlightsMap(o.hl),
   };
 }
 

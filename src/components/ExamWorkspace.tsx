@@ -42,9 +42,7 @@ import {
   HighlightableStem,
   HighlighterSwitch,
   HighlightRange,
-  loadSessionHighlights,
-  saveSessionHighlights,
-  StemHighlightsMap,
+  normalizeRanges,
 } from './HighlightableStem';
 import { QuestionImage } from './QuestionImage';
 
@@ -87,9 +85,6 @@ export const ExamWorkspace: React.FC<ExamWorkspaceProps> = ({
   const [revArea, setRevArea] = useState<string>('ALL');
   const [revAreaTab, setRevAreaTab] = useState<'ALL' | 'BAD' | 'BLANK' | 'OK'>('ALL');
   const [highlighterOn, setHighlighterOn] = useState(false);
-  const [highlightsMap, setHighlightsMap] = useState<StemHighlightsMap>(() =>
-    loadSessionHighlights(`enam_hl_ex_${examId}`),
-  );
 
   const sheetPaneRef = useRef<HTMLElement>(null);
   const resultsRef = useRef<HTMLDivElement>(null);
@@ -110,7 +105,6 @@ export const ExamWorkspace: React.FC<ExamWorkspaceProps> = ({
     setShowExpBox(false);
     setCopyMsg('');
     setCopyFallbackText('');
-    setHighlightsMap(loadSessionHighlights(`enam_hl_ex_${examId}`));
   }, [examId]);
 
   const c = useMemo(() => counts(record), [record]);
@@ -128,19 +122,20 @@ export const ExamWorkspace: React.FC<ExamWorkspaceProps> = ({
   const bankItem = bank?.[String(curIdx + 1)];
   const personalNote = record.exp?.[curIdx] || '';
   const curStemKey = String(curIdx);
-  const curStemHighlights = highlightsMap[curStemKey] || [];
+  const curStemHighlights = record.hl?.[curStemKey] || [];
 
   const updateCurStemHighlights = useCallback(
     (nextRanges: HighlightRange[]) => {
-      setHighlightsMap((prev) => {
-        const next = { ...prev };
-        if (nextRanges.length > 0) next[curStemKey] = nextRanges;
-        else delete next[curStemKey];
-        saveSessionHighlights(`enam_hl_ex_${examId}`, next);
-        return next;
+      const targetKey = curStemKey;
+      const cleaned = normalizeRanges(nextRanges);
+      onUpdateRecord(examId, (r) => {
+        const hl = { ...(r.hl || {}) };
+        if (cleaned.length > 0) hl[targetKey] = cleaned;
+        else delete hl[targetKey];
+        return { ...r, hl };
       });
     },
-    [curStemKey, examId],
+    [curStemKey, examId, onUpdateRecord],
   );
 
   const answer = useCallback(
@@ -258,7 +253,6 @@ export const ExamWorkspace: React.FC<ExamWorkspaceProps> = ({
     setRevArea('ALL');
     setCopyMsg('');
     setCopyFallbackText('');
-    setHighlightsMap({});
     clearSessionHighlights(`enam_hl_ex_${examId}`);
     onUpdateRecord(examId, (r) => ({ ...blankRec(), key: r.key }), { forceSync: true });
   };

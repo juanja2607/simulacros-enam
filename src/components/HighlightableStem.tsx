@@ -1,10 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Eraser, Highlighter } from 'lucide-react';
+import type { HighlightRange } from '../types';
 
-export interface HighlightRange {
-  start: number;
-  end: number;
-}
+export type { HighlightRange };
 
 export type StemHighlightsMap = Record<string, HighlightRange[]>;
 

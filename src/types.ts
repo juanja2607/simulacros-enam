@@ -40,6 +40,11 @@ export interface AnswerChange {
   to: string;
 }
 
+export interface HighlightRange {
+  start: number;
+  end: number;
+}
+
 export interface ExamRecord {
   a: string; // 180 chars of A/B/C/D/-
   f: string; // 180 chars of 0/1 (doubtful)
@@ -52,6 +57,7 @@ export interface ExamRecord {
   chg: AnswerChange[];
   exp: Record<number, string>; // user personal notes per question index
   str: Record<number, string>; // struck options e.g. "AC"
+  hl?: Record<string, HighlightRange[]>; // persisted simulacro stem highlights per question index
 }
 
 export interface ExamStore {
