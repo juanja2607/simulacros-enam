@@ -1140,6 +1140,7 @@ export default function App() {
             examStore={examStore}
             thematicStore={thematicStore}
             banks={banks}
+            targetExam={profile?.targetExam}
             onNavigate={(v) => {
               setPreselectedArea(null);
               navigate(v);

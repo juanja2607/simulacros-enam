@@ -1,15 +1,17 @@
 import React, { useMemo, useState } from 'react';
-import { ArrowRight, BookOpenCheck, ClipboardCheck, Play } from 'lucide-react';
+import { ArrowRight, BookOpenCheck, ClipboardCheck, Download, Play } from 'lucide-react';
 import { ALL_AREA_CODES, AREAS_META, EXAMS, LIMIT, N } from '../data/exams';
 import { clock, counts, day, dec, elapsed, gradeExam } from '../lib/grading';
 import { buildUnifiedMasteryMap } from '../lib/mastery';
 import { LoadedBanksMap } from '../lib/storage';
 import { AppView, AreaCode, ExamStore, ThematicStatsStore } from '../types';
+import { ExportPerformanceModal } from './ExportPerformanceModal';
 
 interface HomeHubProps {
   examStore: ExamStore;
   thematicStore: ThematicStatsStore;
   banks: LoadedBanksMap;
+  targetExam?: string;
   onNavigate: (view: AppView) => void;
   onSelectArea: (area: AreaCode) => void;
   onOpenExam: (id: string) => void;
@@ -43,6 +45,7 @@ export const HomeHub: React.FC<HomeHubProps> = ({
   examStore,
   thematicStore,
   banks,
+  targetExam,
   onNavigate,
   onSelectArea,
   onOpenExam,
@@ -50,6 +53,7 @@ export const HomeHub: React.FC<HomeHubProps> = ({
   onOpenThematicHistory,
 }) => {
   const [sortByWeakest, setSortByWeakest] = useState(false);
+  const [showExportModal, setShowExportModal] = useState(false);
 
   const stats = useMemo(() => {
     const exams = examStore.ex;
@@ -304,9 +308,25 @@ export const HomeHub: React.FC<HomeHubProps> = ({
 
       {/* General Performance Stats (Mastery Curve) */}
       <section aria-label="Estadísticas generales" className="mt-8">
-        <h1 className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-          Resumen de desempeño
-        </h1>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h1 className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+            Resumen de desempeño
+          </h1>
+          <button
+            type="button"
+            onClick={() => setShowExportModal(true)}
+            disabled={stats.totalAnswered === 0 && stats.doneExams === 0}
+            title={
+              stats.totalAnswered === 0 && stats.doneExams === 0
+                ? 'Completa un simulacro o repaso para exportar tu desempeño'
+                : 'Exportar informe ligero de desempeño para analizar con IA'
+            }
+            className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-[#1B3B5F] transition-colors hover:border-[#1B3B5F]/40 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-45 dark:border-slate-700 dark:bg-[#141922] dark:text-[#8AB4E8] dark:hover:border-[#8AB4E8]/50 dark:hover:bg-slate-800/60"
+          >
+            <Download className="h-3.5 w-3.5" />
+            Exportar para IA
+          </button>
+        </div>
         <div className="mt-3 grid grid-cols-1 gap-px overflow-hidden rounded-xl border border-slate-200 bg-slate-200 sm:grid-cols-[minmax(0,1fr)_180px] dark:border-slate-800 dark:bg-slate-800">
           <div className="flex flex-col justify-between gap-5 bg-white p-5 sm:flex-row sm:items-center dark:bg-[#141922]">
             <div>
@@ -623,6 +643,16 @@ export const HomeHub: React.FC<HomeHubProps> = ({
             </div>
           </div>
         </section>
+      )}
+
+      {showExportModal && (
+        <ExportPerformanceModal
+          examStore={examStore}
+          thematicStore={thematicStore}
+          banks={banks}
+          targetExam={targetExam}
+          onClose={() => setShowExportModal(false)}
+        />
       )}
     </div>
   );
